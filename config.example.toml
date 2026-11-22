@@ -1,0 +1,95 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Spare Cycles Lab <sparecycleslab@gmail.com>
+# Author: Spare Cycles Lab <sparecycleslab@gmail.com>
+# brother-ftp configuration -- the ONE place where settings live.
+#
+# EXAMPLE. Copy it first and edit the copy:   cp config.example.toml config.toml
+# config.toml holds personal data (MAC, IP addresses, login name) and is git-ignored;
+# only this example with its placeholders is part of the repository.
+# Set [scanner] mac yourself, then run `./brother-ftp detect`: it writes the verified
+# scanner and server IPs (and your login name, while [delivery] owner is still the
+# placeholder) into config.toml. `install` refuses the example values.
+#
+# Your config.toml is the template used by `sudo ./brother-ftp install`; after
+# that the installed copy /etc/brother-scan-ftp/config.toml is the source of truth.
+# Everything else (vsftpd.conf, PAM file, ufw rule, TLS cert, and the sandbox
+# properties of the transient units `start` creates) is generated from this file.
+# `detect` (on config.toml) and `update-ip` (on the installed copy) change only the
+# values they detect and keep all comments.
+#
+# Values are validated strictly; unknown keys are an error (typo protection).
+
+[scanner]
+# Identity of the scanner. These two are what an IP change is verified against;
+# an IP is only ever accepted if the neighbour table shows exactly this MAC for
+# it and it answers a TCP handshake on one of probe_ports.
+# EXAMPLE: replace with your scanner's MAC address (shown in the Brother's web UI and
+# on its Network Configuration Report; or run `ip neigh` after pinging the scanner).
+mac      = "00:00:5e:00:53:01"
+# mDNS name (avahi), Brother's default is "BRW" + MAC without colons + ".local",
+# e.g. "BRW00005E005301.local". "" disables the lookup (MAC + neighbour table still work).
+hostname = ""
+# Last verified IPv4, written by `detect`. "auto" = detect during install.
+ip       = "auto"
+probe_ports = [631, 80]                 # IPP / web UI: used for the liveness handshake
+
+[server]
+# This workstation. vsftpd listens on `ip` only, which must be on `interface`.
+# "auto" = the interface of the IPv4 default route; or a name from `ip -br addr`, e.g. "enp3s0".
+interface = "auto"
+ip        = "auto"                      # written by `detect`; "auto" = the interface's IPv4
+# Extra DNS names put into the server certificate (Subject Alternative Name),
+# so the Brother profile may use a host name instead of the IP if its DNS can
+# resolve one. TLS verification makes a wrong/spoofed answer harmless.
+# e.g. ["myhost", "myhost.local"] (your `hostname`); [] = IP only.
+cert_names = []
+
+[delivery]
+owner    = "your-login-name"             # EXAMPLE: desktop user who receives the scans; set by `detect`
+dest     = "~/Downloads"                 # "~" = owner's home; install creates it if missing
+max_file_mb   = 200                      # larger uploads are rejected (must fit in inbox_size)
+quiet_secs    = 15                       # file must be unchanged this long before it is taken
+max_wait_secs = 900                      # incomplete PDF/JPEG/TIFF/XPS older than this is rejected (empty files: after quiet_secs)
+reject_max_mb = 512                      # cap for /srv/scanftp/rejected (oldest removed first; 0 = keep none)
+reject_max_files = 1000                  # entry cap for /srv/scanftp/rejected (oldest removed first; 0 = keep none)
+min_free_mb   = 2048                     # never deliver if dest would drop below this much free space
+# How `start` runs the mover (both are transient units, gone after stop/reboot):
+#   "path" inotify-triggered via a transient .path unit (systemd-run --path-property)
+#   "poll" one long-running sandboxed loop that checks the inbox every 5 s
+mover_trigger = "path"
+
+[ftp]
+user       = "scanftp"                   # the only account that can log in
+port       = 21
+pasv_min   = 50000                       # passive data ports (max 100)
+pasv_max   = 50009
+inbox_size = "512M"                      # RAM inbox (tmpfs size=); >= max_file_mb.
+                                         # vsftpd MemoryMax = inbox_size + 64M (tmpfs counts as its memory)
+                                         # inbox_size + 64M must be <= half of the RAM
+inbox_max_files = 1024                   # tmpfs nr_inodes
+max_clients = 4
+max_per_ip  = 2
+# Stricter TLS settings: try true once scanning works, and keep it if scans still arrive.
+require_ssl_reuse   = false
+strict_ssl_read_eof = false
+log_ftp_protocol    = false              # true = log every FTP command (password is masked)
+# Additional FTP verbs, only if a firmware needs them (e.g. "SIZE", "MKD").
+# Verbs that would allow reading, listing, deleting, renaming or active mode
+# (RETR LIST NLST STAT DELE RMD RNFR RNTO SITE PORT EPRT ...) are refused.
+extra_commands = []
+
+[tls]
+# true  = keep the private CA key (root-only, /etc/brother-scan-ftp/tls/ca/).
+#         When an IP changes, a new server certificate is issued by the SAME CA,
+#         so the Brother needs NO re-import. Cost: whoever gets root on this PC
+#         can mint certificates the Brother trusts (root could read the server
+#         key anyway, so this adds little).
+# false = delete the CA key after signing (default). Every change of the
+#         server IP then creates a new CA that must be imported on the Brother again.
+keep_ca_key = false
+ca_days     = 3650
+server_days = 3650
+key_bits    = 3072
+
+[firewall]
+ufw = true                               # add/maintain one ufw allow rule (scanner -> server)

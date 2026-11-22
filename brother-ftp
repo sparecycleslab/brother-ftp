@@ -1,0 +1,1832 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Spare Cycles Lab <sparecycleslab@gmail.com>
+# Author: Spare Cycles Lab <sparecycleslab@gmail.com>
+"""brother-ftp -- upload-only FTPS endpoint for a Brother "Scan to FTP" profile.
+
+All settings live in one TOML file (default /etc/brother-scan-ftp/config.toml).
+Every generated file (vsftpd.conf, PAM, ufw rule, TLS cert, the properties of
+the transient systemd units) is rendered from it. Python 3.11+ stdlib only.
+
+Nothing is enabled at boot and no unit files are installed: `start` launches
+vsftpd and the mover as TRANSIENT sandboxed units (systemd-run) and mounts the
+RAM inbox; `stop` (or a reboot) removes all of it.
+
+Commands (run `brother-ftp COMMAND --help` for the options of one command):
+  check            validate a config file                                          [unprivileged]
+  render           write the generated files and the start plan into a directory   [unprivileged]
+  detect           find the scanner and this PC's IP; write them to config.toml    [unprivileged]
+  status           running state, configured and detected IPs, certificate         [unprivileged]
+  install          install the package, accounts and files; starts nothing         [root]
+  start            check the IPs, mount the RAM inbox, start vsftpd and the mover  [root]
+  stop             stop both, drain or park the inbox, unmount it                  [root]
+  apply            re-render after editing config.toml (restarts if running)       [root]
+  update-ip        re-detect the IPs; --check only reports, otherwise applies      [root]
+  rotate-password  set a new random FTP password                                   [root]
+  rotate-cert      re-issue the server certificate (and the CA if needed)          [root]
+  uninstall        remove everything (delivered scans are kept)                    [root]
+"""
+
+# Release metadata. __version__ is the release number of the whole project: `--version`
+# prints it, `status` shows it, and every rendered vsftpd.conf records it. libexec/mover
+# carries the same number in VERSION (the tests check that both agree).
+__version__ = "1.0.0"
+__author__ = "Spare Cycles Lab <sparecycleslab@gmail.com>"
+__license__ = "MIT"
+
+import argparse
+import datetime
+import difflib
+import fcntl
+import ipaddress
+import json
+import os
+import pwd
+import grp
+import re
+import secrets
+import shlex
+import shutil
+import socket
+import stat
+import string
+import subprocess
+import sys
+import tempfile
+import time
+
+try:
+    import tomllib
+except ModuleNotFoundError:  # pragma: no cover
+    sys.exit("brother-ftp needs Python 3.11+ (tomllib)")
+
+# ------------------------------------------------------------------ constants
+# Every path below is documented in PATHS.md.
+SRC_DIR = os.path.dirname(os.path.realpath(__file__))  # directory of this copy (checkout or LIBDIR)
+TEMPLATES = os.path.join(SRC_DIR, "templates")          # *.in templates of this copy
+ETC = "/etc/brother-scan-ftp"                           # installed config and generated files
+DEFAULT_CONFIG = ETC + "/config.toml"                   # source of truth after install
+TLS = ETC + "/tls"                                      # server key/cert, CA cert to import
+CA_DIR = TLS + "/ca"                                    # root-only signing directory
+LIBDIR = "/usr/local/lib/brother-scan-ftp"              # root-owned copy of the code
+SBIN_LINK = "/usr/local/sbin/brother-ftp"               # symlink to LIBDIR/brother-ftp
+BASE = "/srv/scanftp"                                   # data root
+CHROOT = BASE + "/root"                                 # FTP chroot (root-owned, read-only)
+INBOX = CHROOT + "/inbox"                               # tmpfs mount point, the only writable FTP dir
+REJECT = BASE + "/rejected"                             # rejected and parked uploads
+RUNDIR = "/run/brother-scan-ftp"                        # runtime dir; holds vsftpd's empty jail dir
+LOCK_FILE = "/run/brother-scan-ftp.lock"                # flock: one root command at a time
+FTP_UNIT = "brother-scan-ftp.service"                   # transient vsftpd unit
+MOVER_UNIT = "brother-scan-mover"                       # transient .service (+ .path in "path" mode)
+PARK_UNIT = "brother-scan-park.service"                 # transient, only during `stop` (mover, PARK=1)
+NOPRIV_USER = "scanftp-nopriv"                          # vsftpd's unprivileged helper account
+UFW_COMMENT = "brother-scan-ftp"                        # comment that marks our ufw rule
+SSHD_SNIPPET = "/etc/ssh/sshd_config.d/90-brother-scan-ftp.conf"  # DenyUsers for both accounts
+POLICY_RC = "/usr/sbin/policy-rc.d"                     # temporary, only while apt runs
+# FTP verbs allowed after login (vsftpd cmds_allowed): enough for STOR, nothing that reads.
+BASE_CMDS = ["ABOR", "AUTH", "CWD", "EPSV", "FEAT", "MODE", "NOOP", "OPTS", "PASS",
+             "PASV", "PBSZ", "PROT", "PWD", "QUIT", "STOR", "STRU", "SYST", "TYPE", "USER"]
+# Extra verbs a user may enable: none of them reads, lists, deletes or renames.
+# (APPE/REST are excluded too: they would allow modifying an existing upload.)
+ALLOWED_EXTRA_CMDS = {"SIZE", "MDTM", "MKD", "XMKD", "XPWD", "XCWD", "CDUP", "XCUP",
+                      "ALLO", "STOU", "HELP"}
+EXIT_CHANGED = 10   # exit code of `start` and `update-ip --check` when an IP changed
+
+DRY = False         # set by --dry-run: print changes instead of making them
+
+
+# ------------------------------------------------------------------ helpers
+class ConfigError(Exception):
+    """Invalid configuration; main() prints the message and exits with 1."""
+
+
+def log(msg, level=6):
+    """Print with a syslog priority prefix when running under systemd (journald parses <N>)."""
+    if os.environ.get("INVOCATION_ID"):
+        print(f"<{level}>{msg}", flush=True)
+    else:
+        prefix = {3: "ERROR: ", 4: "WARNING: "}.get(level, "")
+        print(prefix + msg, file=sys.stderr if level <= 4 else sys.stdout, flush=True)
+
+
+def info(msg):
+    """Progress message (prefixed with '==> ' on a terminal)."""
+    log("==> " + msg if not os.environ.get("INVOCATION_ID") else msg)
+
+
+def warn(msg):
+    """Warning (stderr on a terminal, priority 4 in the journal)."""
+    log(msg, 4)
+
+
+def die(msg, code=1):
+    """Print an error and exit with `code`."""
+    log(msg, 3)
+    sys.exit(code)
+
+
+def run(args, check=True, capture=False, input=None, timeout=120, mutate=True):
+    """Run a command. mutate=True commands are only printed in --dry-run."""
+    if DRY and mutate:
+        print("[dry-run] " + " ".join(_q(a) for a in args))
+        return subprocess.CompletedProcess(args, 0, "", "")
+    return subprocess.run(args, check=check, text=True, input=input, timeout=timeout,
+                          stdout=subprocess.PIPE if capture else None,
+                          stderr=subprocess.PIPE if capture else None)
+
+
+def _q(a):
+    """Shell-quote one argument for display."""
+    return a if re.fullmatch(r"[A-Za-z0-9_./:=@,+-]+", a) else "'" + a.replace("'", "'\\''") + "'"
+
+
+_LOCK_FD = None     # open fd of LOCK_FILE while this process holds the lock
+
+
+def take_lock(path=None):
+    """Exclusive, non-blocking flock so two root commands (start/stop/apply/...) never interleave.
+    Held until the process exits; the kernel releases it even after a crash."""
+    global _LOCK_FD
+    if _LOCK_FD is not None:
+        return
+    path = path or LOCK_FILE
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, 0o600)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(f"{path} is not a regular file")
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(fd)
+        die(f"another brother-ftp command is running (lock {path}); try again when it has finished")
+    except OSError:
+        os.close(fd)
+        raise
+    _LOCK_FD = fd
+
+
+def need_root():
+    """Exit unless running as root (except with --dry-run); as root, take the command lock."""
+    if os.geteuid() != 0 and not DRY:
+        die("this command must run as root (sudo)")
+    if os.geteuid() == 0 and not DRY:
+        take_lock()
+
+
+def write_file(path, content, mode=0o644, owner="root", group="root"):
+    """Atomically write if content differs. Returns True if changed."""
+    data = content.encode() if isinstance(content, str) else content
+    try:
+        with open(path, "rb") as f:
+            old = f.read()
+    except FileNotFoundError:
+        old = None
+    st_ok = False
+    if old == data:
+        st = os.stat(path)
+        st_ok = ((st.st_mode & 0o7777) == mode and st.st_uid == pwd.getpwnam(owner).pw_uid
+                 and st.st_gid == grp.getgrnam(group).gr_gid)
+        if st_ok:
+            return False
+    if DRY:
+        print(f"[dry-run] write {path} (mode {mode:o}{', changed' if old != data else ', perms'})")
+        if old is not None and old != data and isinstance(content, str):
+            sys.stdout.writelines(difflib.unified_diff(
+                old.decode(errors="replace").splitlines(True), content.splitlines(True),
+                fromfile=path, tofile=path + " (new)", n=1))
+        return True
+    d = os.path.dirname(path)
+    fd, tmp = tempfile.mkstemp(dir=d, prefix="." + os.path.basename(path) + ".")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        os.chown(tmp, pwd.getpwnam(owner).pw_uid, grp.getgrnam(group).gr_gid)
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        raise
+    return True
+
+
+def ensure_dir(path, mode, owner="root", group="root"):
+    """Create a directory if needed and set its mode and owner."""
+    if DRY:
+        if not os.path.isdir(path):
+            print(f"[dry-run] mkdir {path} (mode {mode:o}, {owner}:{group})")
+        return
+    os.makedirs(path, exist_ok=True)
+    os.chown(path, pwd.getpwnam(owner).pw_uid, grp.getgrnam(group).gr_gid)
+    os.chmod(path, mode)
+
+
+# ------------------------------------------------------------------ configuration
+# Every config section and key with its default; None marks a required string.
+SCHEMA = {
+    "scanner": {"mac": None, "hostname": "", "ip": "auto", "probe_ports": [631, 80]},
+    "server": {"interface": None, "ip": "auto", "cert_names": []},
+    "delivery": {"owner": None, "dest": "~/Downloads", "max_file_mb": 200,
+                 "quiet_secs": 15, "max_wait_secs": 900, "mover_trigger": "path",
+                 "reject_max_mb": 512, "reject_max_files": 1000, "min_free_mb": 2048},
+    "ftp": {"user": "scanftp", "port": 21, "pasv_min": 50000, "pasv_max": 50009,
+            "inbox_size": "512M", "inbox_max_files": 1024, "max_clients": 4, "max_per_ip": 2,
+            "require_ssl_reuse": False, "strict_ssl_read_eof": False,
+            "log_ftp_protocol": False, "extra_commands": []},
+    "tls": {"keep_ca_key": False, "ca_days": 3650, "server_days": 3650, "key_bits": 3072},
+    "firewall": {"ufw": True},
+}
+
+# Values in config.example.toml that every user must replace before `install`
+# (00:00:5e:00:53:xx is the documentation MAC range of RFC 7042).
+EXAMPLE_VALUES = {("scanner", "mac"): "00:00:5e:00:53:01", ("delivery", "owner"): "your-login-name"}
+
+# Syntax checks of config values (used with fullmatch).
+RE_NAME = re.compile(r"[a-z_][a-z0-9_-]{0,31}")         # Linux user name
+RE_MAC = re.compile(r"[0-9a-f]{2}(:[0-9a-f]{2}){5}")      # lower-case MAC address
+RE_HOST = re.compile(r"(?=.{1,253}$)([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*")
+RE_IFACE = re.compile(r"[A-Za-z0-9_.:-]{1,15}")           # network interface name
+RE_PATH = re.compile(r"(~|/)[A-Za-z0-9._/-]*")             # absolute or ~/ path, no spaces
+RE_SIZE = re.compile(r"[1-9][0-9]*[kKmMgG]?")              # tmpfs size= value
+MIB = 1024 * 1024
+# vsftpd's own memory (processes, TLS, buffers) on top of the RAM inbox: tmpfs pages are
+# charged to the cgroup that writes them, so the unit's MemoryMax must cover the inbox too.
+VSFTPD_MEM_OVERHEAD_MB = 64
+
+
+def size_bytes(s):
+    """tmpfs-style size (512M, 1G, 300000k, plain bytes) -> bytes (binary multiples)."""
+    mult = {"k": 1024, "m": MIB, "g": 1024 * MIB}.get(s[-1].lower(), 1)
+    return int(s[:-1] if mult != 1 else s) * mult
+
+
+def mem_total_bytes():
+    """MemTotal of this machine from /proc/meminfo, or None if unknown."""
+    try:
+        with open("/proc/meminfo") as fh:
+            for line in fh:
+                if line.startswith("MemTotal:"):
+                    return int(line.split()[1]) * 1024
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
+def vsftpd_memory_max(cfg):
+    """MemoryMax= for the vsftpd unit: whole inbox + vsftpd overhead, in MiB."""
+    return -(-size_bytes(cfg.ftp["inbox_size"]) // MIB) + VSFTPD_MEM_OVERHEAD_MB
+
+
+class Cfg:
+    """Validated configuration (attribute access: cfg.scanner['ip'] etc.)."""
+
+    def __init__(self, raw, path):
+        self.path = path
+        self.raw = raw
+        for sec in SCHEMA:
+            setattr(self, sec, raw[sec])
+
+
+def _type_ok(default, value):
+    """True if value has the type of the schema default (None: a required string)."""
+    if default is None:
+        return isinstance(value, str)
+    if isinstance(default, bool):
+        return isinstance(value, bool)
+    if isinstance(default, int):
+        return isinstance(value, int) and not isinstance(value, bool)
+    return isinstance(value, type(default))
+
+
+def validate(raw):
+    """Merge defaults, type-check and value-check. Raises ConfigError."""
+    errs = []
+    out = {}
+    for sec, keys in SCHEMA.items():
+        given = raw.get(sec, {})
+        if not isinstance(given, dict):
+            raise ConfigError(f"[{sec}] must be a table")
+        for k in given:
+            if k not in keys:
+                errs.append(f"[{sec}] unknown key '{k}'")
+        merged = {}
+        for k, default in keys.items():
+            if k in given:
+                v = given[k]
+                if not _type_ok(default, v):
+                    errs.append(f"[{sec}] {k}: wrong type ({type(v).__name__})")
+                    continue
+                merged[k] = v
+            elif default is None:
+                errs.append(f"[{sec}] {k} is required")
+            else:
+                merged[k] = list(default) if isinstance(default, list) else default
+        out[sec] = merged
+    for sec in raw:
+        if sec not in SCHEMA:
+            errs.append(f"unknown section [{sec}]")
+    if errs:
+        raise ConfigError("; ".join(errs))
+
+    s, v, d, f, t = (out[x] for x in ("scanner", "server", "delivery", "ftp", "tls"))
+
+    def chk(cond, msg):
+        """Record msg as an error unless cond holds."""
+        if not cond:
+            errs.append(msg)
+
+    s["mac"] = s["mac"].lower()
+    chk(RE_MAC.fullmatch(s["mac"]), "[scanner] mac must look like aa:bb:cc:dd:ee:ff")
+    chk(s["hostname"] == "" or RE_HOST.fullmatch(s["hostname"]), "[scanner] hostname invalid")
+    chk(all(isinstance(p, int) and 1 <= p <= 65535 for p in s["probe_ports"]) and 1 <= len(s["probe_ports"]) <= 4,
+        "[scanner] probe_ports: 1-4 TCP ports")
+    for sec, key in (("scanner", "ip"), ("server", "ip")):
+        val = out[sec][key]
+        if val != "auto":
+            try:
+                ip = ipaddress.IPv4Address(val)
+                chk(ip.is_private and not ip.is_loopback and not ip.is_link_local and not ip.is_multicast,
+                    f"[{sec}] ip must be a private LAN IPv4 address")
+            except ValueError:
+                errs.append(f"[{sec}] ip must be an IPv4 address or \"auto\"")
+    if s["ip"] != "auto" and s["ip"] == v["ip"]:
+        errs.append("scanner and server ip are identical")
+    chk(v["interface"] == "auto" or RE_IFACE.fullmatch(v["interface"]), "[server] interface invalid")
+    chk(all(isinstance(n, str) and RE_HOST.fullmatch(n) and not re.fullmatch(r"[0-9.]+", n)
+            for n in v["cert_names"]) and len(v["cert_names"]) <= 8,
+        "[server] cert_names: up to 8 DNS names")
+    chk(RE_NAME.fullmatch(d["owner"]) and d["owner"] != "root", "[delivery] owner must be a normal user name")
+    chk(RE_PATH.fullmatch(d["dest"]) and ".." not in d["dest"].split("/"),
+        "[delivery] dest must be an absolute or ~/ path of [A-Za-z0-9._/-]")
+    chk(1 <= d["max_file_mb"] <= 4096, "[delivery] max_file_mb 1..4096")
+    chk(5 <= d["quiet_secs"] <= 600, "[delivery] quiet_secs 5..600")
+    chk(60 <= d["max_wait_secs"] <= 86400, "[delivery] max_wait_secs 60..86400")
+    chk(0 <= d["reject_max_mb"] <= 100000, "[delivery] reject_max_mb 0..100000")
+    chk(0 <= d["reject_max_files"] <= 100000, "[delivery] reject_max_files 0..100000")
+    chk(0 <= d["min_free_mb"] <= 10_000_000, "[delivery] min_free_mb 0..10000000")
+    chk(RE_NAME.fullmatch(f["user"]) and f["user"] not in ("root", d["owner"], NOPRIV_USER),
+        "[ftp] user invalid")
+    chk(1 <= f["port"] <= 65535, "[ftp] port 1..65535")
+    chk(1024 <= f["pasv_min"] <= f["pasv_max"] <= 65535 and f["pasv_max"] - f["pasv_min"] < 100,
+        "[ftp] pasv_min..pasv_max within 1024-65535, at most 100 ports")
+    chk(not (f["pasv_min"] <= f["port"] <= f["pasv_max"]), "[ftp] port inside passive range")
+    if not RE_SIZE.fullmatch(f["inbox_size"]):
+        errs.append("[ftp] inbox_size like 256M or 1G")
+    else:
+        ib = size_bytes(f["inbox_size"])
+        chk(16 * MIB <= ib <= 8192 * MIB, "[ftp] inbox_size 16M..8G")
+        chk(ib >= d["max_file_mb"] * MIB, f"[ftp] inbox_size ({f['inbox_size']}) must be at least "
+            f"[delivery] max_file_mb ({d['max_file_mb']} MiB), or the largest allowed scan cannot arrive")
+        mem = mem_total_bytes()
+        if mem:
+            # a full inbox is RAM (tmpfs) charged to vsftpd's MemoryMax; never let it take > half
+            chk(ib + VSFTPD_MEM_OVERHEAD_MB * MIB <= mem // 2,
+                f"[ftp] inbox_size ({f['inbox_size']}) + {VSFTPD_MEM_OVERHEAD_MB}M exceeds half of this "
+                f"machine's RAM ({mem // MIB} MiB); a full inbox would be RAM taken from the desktop")
+    chk(16 <= f["inbox_max_files"] <= 100000, "[ftp] inbox_max_files 16..100000")
+    chk(1 <= f["max_clients"] <= 32 and 1 <= f["max_per_ip"] <= f["max_clients"], "[ftp] max_clients/max_per_ip")
+    f["extra_commands"] = [str(c).upper() for c in f["extra_commands"]]
+    bad = [c for c in f["extra_commands"] if c not in ALLOWED_EXTRA_CMDS]
+    chk(not bad, f"[ftp] extra_commands not allowed (would widen access or unknown): {bad}; "
+                 f"allowed: {sorted(ALLOWED_EXTRA_CMDS)}")
+    chk(t["key_bits"] in (2048, 3072, 4096), "[tls] key_bits 2048/3072/4096")
+    chk(30 <= t["ca_days"] <= 36500 and 30 <= t["server_days"] <= t["ca_days"], "[tls] days")
+    chk(d["mover_trigger"] in ("path", "poll"), '[delivery] mover_trigger must be "path" or "poll"')
+    if errs:
+        raise ConfigError("; ".join(errs))
+    return out
+
+
+def example_values_left(cfg):
+    """Settings still at the config.example.toml placeholder, as 'section.key' strings."""
+    return [f"{s}.{k}" for (s, k), v in EXAMPLE_VALUES.items() if getattr(cfg, s)[k] == v]
+
+
+def load_config(path):
+    """Parse and validate a TOML config file. Raises ConfigError."""
+    try:
+        with open(path, "rb") as fh:
+            raw = tomllib.load(fh)
+    except FileNotFoundError:
+        raise ConfigError(f"{path} not found")
+    except tomllib.TOMLDecodeError as e:
+        raise ConfigError(f"{path}: {e}")
+    return Cfg(validate(raw), path)
+
+
+def set_toml_value(text, section, key, value):
+    """Replace `key = "..."` inside [section], keeping comments. Returns new text."""
+    lines = text.splitlines(True)
+    cur = None
+    sec_line = None
+    pat = re.compile(r'^(\s*' + re.escape(key) + r'\s*=\s*)"[^"\n]*"(.*)$', re.S)
+    for i, line in enumerate(lines):
+        m = re.match(r"^\s*\[([A-Za-z0-9_-]+)\]\s*(#.*)?$", line)
+        if m:
+            cur = m.group(1)
+            if cur == section:
+                sec_line = i
+            continue
+        if cur == section:
+            m = pat.match(line)
+            if m:
+                lines[i] = f'{m.group(1)}"{value}"{m.group(2)}'
+                break
+    else:
+        if sec_line is None:
+            raise ConfigError(f"section [{section}] not found")
+        lines.insert(sec_line + 1, f'{key} = "{value}"\n')
+    new = "".join(lines)
+    if tomllib.loads(new)[section][key] != value:  # paranoia: verify the edit parsed as intended
+        raise ConfigError(f"failed to set {section}.{key}")
+    return new
+
+
+def update_config_file(path, changes):
+    """changes: {(section, key): value}. Writes atomically, keeps comments."""
+    with open(path) as fh:
+        text = fh.read()
+    for (sec, key), val in changes.items():
+        text = set_toml_value(text, sec, key, val)
+    validate(tomllib.loads(text))
+    st = os.stat(path)
+    if DRY:
+        print(f"[dry-run] update {path}: " + ", ".join(f"{s}.{k}={v}" for (s, k), v in changes.items()))
+        return
+    write_file(path, text, mode=st.st_mode & 0o777, owner=pwd.getpwuid(st.st_uid).pw_name,
+               group=grp.getgrgid(st.st_gid).gr_name)
+
+
+def write_local_config(path, changes):
+    """Write changes {(section, key): value} into a local config file such as ./config.toml.
+    Never the shipped example and never the installed config (that is `update-ip`'s job).
+    Prints a diff, keeps the previous content in <file>.bak, writes atomically with mode 0600
+    (the file holds personal data). Returns True if the file was changed."""
+    real = os.path.realpath(path)
+    if os.path.basename(real) == "config.example.toml":
+        raise ConfigError(f"{path} is the shipped example; copy it to config.toml and use the copy")
+    if real == os.path.realpath(DEFAULT_CONFIG):
+        raise ConfigError(f"{path} is the installed config; change it with `sudo brother-ftp update-ip`")
+    st = os.lstat(path)
+    if not stat.S_ISREG(st.st_mode):
+        raise ConfigError(f"{path} is not a regular file")
+    with open(path, encoding="utf-8") as fh:
+        old = fh.read()
+    new = old
+    for (sec, key), val in changes.items():
+        new = set_toml_value(new, sec, key, val)
+    validate(tomllib.loads(new))
+    if new == old:
+        return False
+    sys.stdout.writelines(difflib.unified_diff(old.splitlines(True), new.splitlines(True),
+                                               fromfile=path, tofile=path + " (new)", n=0))
+    if DRY:
+        print(f"[dry-run] {path} not changed")
+        return False
+    d = os.path.dirname(real)
+    for target, text in ((real + ".bak", old), (real, new)):
+        fd, tmp = tempfile.mkstemp(dir=d, prefix="." + os.path.basename(real) + ".")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(text)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.chmod(tmp, 0o600)
+            if os.geteuid() == 0:            # sudo: keep the file owned by its user
+                os.chown(tmp, st.st_uid, st.st_gid)
+            os.replace(tmp, target)
+        except BaseException:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+            raise
+    return True
+
+
+def login_user():
+    """Name of the person running the command (SUDO_USER under sudo), or None for plain root."""
+    if os.geteuid() == 0:
+        name = os.environ.get("SUDO_USER", "")
+        return name if name and name != "root" and RE_NAME.fullmatch(name) else None
+    return pwd.getpwuid(os.getuid()).pw_name
+
+
+# ------------------------------------------------------------------ derived values
+def owner_info(cfg):
+    """(passwd entry, primary group name) of [delivery] owner."""
+    try:
+        pw = pwd.getpwnam(cfg.delivery["owner"])
+    except KeyError:
+        raise ConfigError(f"[delivery] owner {cfg.delivery['owner']} does not exist")
+    return pw, grp.getgrgid(pw.pw_gid).gr_name
+
+
+def dest_dir(cfg):
+    """Absolute delivery directory, with a leading ~ expanded to the owner's home."""
+    pw, _ = owner_info(cfg)
+    dest = cfg.delivery["dest"]
+    if dest == "~" or dest.startswith("~/"):
+        dest = pw.pw_dir + dest[1:]
+    dest = os.path.normpath(dest)
+    if dest in ("/", "/home", "/etc", "/usr", "/var", "/srv", BASE) or dest.startswith(BASE + "/"):
+        raise ConfigError(f"[delivery] dest {dest} is not allowed")
+    return dest
+
+
+def ftp_ids(cfg):
+    """(uid, gid) of the FTP account, or (None, None) if it does not exist yet."""
+    try:
+        return pwd.getpwnam(cfg.ftp["user"]).pw_uid, grp.getgrnam(cfg.ftp["user"]).gr_gid
+    except KeyError:
+        return None, None
+
+
+def substitutions(cfg, ftp_uid="0", ftp_gid="0"):
+    """Values for the @PLACEHOLDERS@ in the templates."""
+    _, owner_group = owner_info(cfg)
+    yn = lambda b: "YES" if b else "NO"
+    return {
+        "SERVER_IP": cfg.server["ip"], "SCANNER_IP": cfg.scanner["ip"],
+        "NOPRIV_USER": NOPRIV_USER, "FTP_PORT": str(cfg.ftp["port"]),
+        "PASV_MIN": str(cfg.ftp["pasv_min"]), "PASV_MAX": str(cfg.ftp["pasv_max"]),
+        "MAX_CLIENTS": str(cfg.ftp["max_clients"]), "MAX_PER_IP": str(cfg.ftp["max_per_ip"]),
+        "CMDS_ALLOWED": ",".join(BASE_CMDS + [c for c in cfg.ftp["extra_commands"] if c not in BASE_CMDS]),
+        "REQUIRE_SSL_REUSE": yn(cfg.ftp["require_ssl_reuse"]),
+        "STRICT_SSL_READ_EOF": yn(cfg.ftp["strict_ssl_read_eof"]),
+        "LOG_FTP_PROTOCOL": yn(cfg.ftp["log_ftp_protocol"]),
+        "INBOX": INBOX, "REJECT": REJECT, "DEST": dest_dir(cfg), "LIBDIR": LIBDIR,
+        "OWNER": cfg.delivery["owner"], "OWNER_GROUP": owner_group, "FTP_GROUP": cfg.ftp["user"],
+        "FTP_UID": str(ftp_uid), "FTP_GID": str(ftp_gid),
+        "INBOX_SIZE": cfg.ftp["inbox_size"], "INBOX_MAX_FILES": str(cfg.ftp["inbox_max_files"]),
+        "MAX_BYTES": str(cfg.delivery["max_file_mb"] * 1024 * 1024),
+        "MEMORY_MAX": f"{vsftpd_memory_max(cfg)}M",
+        "REJECT_MAX_KB": str(cfg.delivery["reject_max_mb"] * 1024),
+        "REJECT_MAX_FILES": str(cfg.delivery["reject_max_files"]),
+        "MIN_FREE_KB": str(cfg.delivery["min_free_mb"] * 1024),
+        "QUIET_SECS": str(cfg.delivery["quiet_secs"]), "MAX_WAIT_SECS": str(cfg.delivery["max_wait_secs"]),
+        "VERSION": __version__,
+    }
+
+
+def render_template(name, subs):
+    """Fill the @PLACEHOLDERS@ of a template. Raises ConfigError if one is left."""
+    with open(os.path.join(TEMPLATES, name)) as fh:
+        text = fh.read()
+    text = re.sub(r"@([A-Z0-9_]+)@", lambda m: subs[m.group(1)] if m.group(1) in subs else m.group(0), text)
+    left = re.findall(r"@[A-Z0-9_]+@", text)
+    if left:
+        raise ConfigError(f"template {name}: unrendered placeholders {sorted(set(left))}")
+    return text
+
+
+def render_all(cfg, ftp_uid="0", ftp_gid="0"):
+    """Persistent generated files: {absolute target path: (content, mode)}."""
+    if "auto" in (cfg.scanner["ip"], cfg.server["ip"]):
+        raise ConfigError("ip = \"auto\" must be resolved first (brother-ftp detect / install)")
+    subs = substitutions(cfg, ftp_uid, ftp_gid)
+    return {
+        ETC + "/vsftpd.conf": (render_template("vsftpd.conf.in", subs), 0o644),
+        ETC + "/user_list": (cfg.ftp["user"] + "\n", 0o644),
+        "/etc/pam.d/brother-scan-ftp": (render_template("pam.brother-scan-ftp.in", subs), 0o644),
+        SSHD_SNIPPET: (f"# brother-scan-ftp: upload accounts never get SSH\nDenyUsers {cfg.ftp['user']} {NOPRIV_USER}\n", 0o644),
+    }
+
+
+def read_props(name, subs):
+    """A *.props.in template -> list of 'Key=Value' strings (comments/blank lines dropped)."""
+    out = []
+    for line in render_template(name, subs).splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if not re.fullmatch(r"[A-Za-z]+=.*", line):
+            raise ConfigError(f"{name}: bad property line {line!r}")
+        out.append(line)
+    return out
+
+
+def mount_options(cfg, ftp_uid, ftp_gid):
+    """tmpfs mount options of the RAM inbox."""
+    return (f"size={cfg.ftp['inbox_size']},nr_inodes={cfg.ftp['inbox_max_files']},mode=2770,"
+            f"uid={ftp_uid},gid={ftp_gid},nosuid,nodev,noexec,noatime")
+
+
+def start_plan(cfg, ftp_uid, ftp_gid):
+    """The exact commands `start` runs (after the IP check and file sync), as argv lists."""
+    subs = substitutions(cfg, ftp_uid, ftp_gid)
+    mover_props = read_props("brother-scan-mover.props.in", subs)
+    if cfg.delivery["mover_trigger"] == "path":
+        mover = ["systemd-run", "--quiet", "--unit=" + MOVER_UNIT,
+                 "--path-property=DirectoryNotEmpty=" + INBOX, "--property=Type=oneshot"]
+    else:
+        mover = ["systemd-run", "--quiet", "--unit=" + MOVER_UNIT, "--property=Type=simple",
+                 "--property=Restart=on-failure", "--property=Environment=WATCH=1"]
+    mover += ["--property=" + p for p in mover_props] + ["--", LIBDIR + "/libexec/mover"]
+    ftp = (["systemd-run", "--quiet", "--unit=" + FTP_UNIT, "--collect"]
+           + ["--property=" + p for p in read_props("brother-scan-ftp.props.in", subs)]
+           + ["--", "/usr/sbin/vsftpd", ETC + "/vsftpd.conf"])
+    return [
+        ["install", "-d", "-m", "0755", RUNDIR],
+        ["install", "-d", "-m", "0555", RUNDIR + "/empty"],
+        ["mount", "-t", "tmpfs", "-o", mount_options(cfg, ftp_uid, ftp_gid), "brother-scan-inbox", INBOX],
+        mover,
+        ftp,
+    ]
+
+
+def park_plan(cfg, ftp_uid, ftp_gid):
+    """`stop`: run the mover once with PARK=1, as the owner in the mover's sandbox, to move
+    unfinished uploads into REJECT under the reject caps. Root never writes in REJECT."""
+    props = [p for p in read_props("brother-scan-mover.props.in", substitutions(cfg, ftp_uid, ftp_gid))
+             if not p.startswith(("TimeoutStartSec=", "Description="))]
+    return (["systemd-run", "--quiet", "--wait", "--collect", "--unit=" + PARK_UNIT,
+             "--property=Description=Park unfinished Brother scan uploads in " + REJECT + " (transient)",
+             "--property=Type=oneshot", "--property=TimeoutStartSec=10min", "--property=Environment=PARK=1"]
+            + ["--property=" + p for p in props] + ["--", LIBDIR + "/libexec/mover"])
+
+
+# ------------------------------------------------------------------ detection (read-only)
+def _cmd_json(args):
+    """Parsed JSON output of a read-only command (ip -j ...), or [] on any failure."""
+    try:
+        r = subprocess.run(args, capture_output=True, text=True, timeout=10)
+        return json.loads(r.stdout or "[]") if r.returncode == 0 else []
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        return []
+
+
+def iface_ipv4(iface):
+    """Primary global IPv4 addresses (with prefix) on iface."""
+    res = []
+    for link in _cmd_json(["ip", "-j", "-4", "addr", "show", "dev", iface]):
+        for a in link.get("addr_info", []):
+            if a.get("family") == "inet" and a.get("scope") == "global" and not a.get("secondary"):
+                res.append(ipaddress.IPv4Interface(f"{a['local']}/{a['prefixlen']}"))
+    return res
+
+
+def neighbours(iface):
+    """{ip: mac} of the usable IPv4 neighbour entries on iface."""
+    out = {}
+    for n in _cmd_json(["ip", "-j", "-4", "neigh", "show", "dev", iface]):
+        st = n.get("state", [])
+        if n.get("lladdr") and not set(st) & {"FAILED", "INCOMPLETE", "NOARP"}:
+            out[n["dst"]] = n["lladdr"].lower()
+    return out
+
+
+def default_route_iface():
+    """Interface of the IPv4 default route, or None if there is none (or several differ)."""
+    devs = {r.get("dev") for r in _cmd_json(["ip", "-j", "-4", "route", "show", "default"]) if r.get("dev")}
+    return devs.pop() if len(devs) == 1 else None
+
+
+def server_iface(cfg):
+    """[server] interface, with "auto" resolved to the default-route interface (None if unknown)."""
+    iface = cfg.server["interface"]
+    return default_route_iface() if iface == "auto" else iface
+
+
+def mdns_lookup(hostname):
+    """IPv4 address of an mDNS host name (avahi-resolve), or None."""
+    if not hostname or not shutil.which("avahi-resolve"):
+        return None
+    try:
+        r = subprocess.run(["avahi-resolve", "-4", "-n", hostname], capture_output=True, text=True, timeout=8)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    m = re.match(r"^\S+\s+([0-9.]+)\s*$", r.stdout.strip())
+    return m.group(1) if m and r.returncode == 0 else None
+
+
+def tcp_probe(ip, ports, timeout=2.0):
+    """First of ports on which ip completes a TCP handshake, or None."""
+    for p in ports:
+        try:
+            with socket.create_connection((ip, p), timeout=timeout):
+                return p
+        except OSError:
+            continue
+    return None
+
+
+def verify_scanner_ip(cfg, ip, iface):
+    """True only if ip answers a TCP handshake AND the neighbour entry for it is the configured MAC."""
+    port = tcp_probe(ip, cfg.scanner["probe_ports"])
+    if port is None:
+        return False, "no TCP answer on " + ",".join(map(str, cfg.scanner["probe_ports"]))
+    mac = neighbours(iface).get(ip)
+    if mac != cfg.scanner["mac"]:
+        return False, f"answered on :{port} but MAC is {mac or 'unknown'}, expected {cfg.scanner['mac']}"
+    return True, f"answered on :{port}, MAC {mac} matches"
+
+
+def detect(cfg):
+    """Return dict(iface, server_ip, server_net, scanner_ip, notes, errors). Read-only; at most a few TCP handshakes."""
+    notes, errors = [], []
+    iface = server_iface(cfg)
+    addrs = iface_ipv4(iface) if iface else []
+    server = None
+    if not iface:
+        errors.append('[server] interface = "auto" but there is no single IPv4 default route; set the interface')
+    elif not addrs:
+        errors.append(f"no IPv4 address on {iface}")
+    else:
+        conf = cfg.server["ip"]
+        match = [a for a in addrs if str(a.ip) == conf]
+        if match:
+            server = match[0]
+        elif len(addrs) == 1:
+            server = addrs[0]
+        else:
+            errors.append(f"{iface} has several IPv4 addresses {[str(a) for a in addrs]}; set [server] ip")
+        if server and not server.ip.is_private:
+            errors.append(f"{server.ip} on {iface} is not a private address; refusing")
+            server = None
+    scanner = None
+    if server:
+        net = server.network
+        cands = []
+        if cfg.scanner["ip"] != "auto":
+            cands.append(("configured", cfg.scanner["ip"]))
+        m = mdns_lookup(cfg.scanner["hostname"])
+        if m:
+            cands.append(("mDNS " + cfg.scanner["hostname"], m))
+        elif cfg.scanner["hostname"]:
+            notes.append(f"mDNS lookup of {cfg.scanner['hostname']} gave no answer")
+        for ip, mac in neighbours(iface).items():
+            if mac == cfg.scanner["mac"]:
+                cands.append(("neighbour table", ip))
+        verified, seen = [], set()
+        for src, ip in cands:
+            if ip in seen:
+                continue
+            seen.add(ip)
+            try:
+                if ipaddress.IPv4Address(ip) not in net:
+                    notes.append(f"{ip} ({src}) is outside {net}; ignored")
+                    continue
+                if ipaddress.IPv4Address(ip) == server.ip:
+                    notes.append(f"{ip} ({src}) is this PC's own address; ignored")
+                    continue
+            except ValueError:
+                continue
+            ok, why = verify_scanner_ip(cfg, ip, iface)
+            notes.append(f"{ip} ({src}): {why}")
+            if ok:
+                verified.append(ip)
+        if len(verified) == 1:
+            scanner = verified[0]
+            if m and m != scanner:
+                notes.append(f"mDNS says {m}, but only {scanner} verified by MAC; using {scanner}")
+        elif not verified:
+            errors.append(f"scanner with MAC {cfg.scanner['mac']} not found (switched off / asleep?)")
+        else:
+            errors.append(f"MAC {cfg.scanner['mac']} verified on several IPs {verified}; refusing to choose")
+    return {"iface": iface, "server_ip": str(server.ip) if server else None, "server_net": str(server.network) if server else None,
+            "scanner_ip": scanner, "notes": notes, "errors": errors}
+
+
+# ------------------------------------------------------------------ TLS
+def openssl(*args, capture=True):
+    """Run openssl. Raises CalledProcessError on failure."""
+    return subprocess.run(["openssl", *args], check=True, text=True, capture_output=capture)
+
+
+def cert_sans(path):
+    """Subject Alternative Names of a certificate as {'IP:..', 'DNS:..'}, or None if unreadable."""
+    try:
+        out = openssl("x509", "-in", path, "-noout", "-ext", "subjectAltName").stdout
+    except (subprocess.CalledProcessError, FileNotFoundError):
+        return None
+    return set(x.strip() for x in out.split("\n", 1)[-1].replace("IP Address:", "IP:").split(",") if x.strip())
+
+
+def wanted_sans(cfg):
+    """Subject Alternative Names the server certificate must have."""
+    return {"IP:" + cfg.server["ip"]} | {"DNS:" + n for n in cfg.server["cert_names"]}
+
+
+def cert_valid_days(path):
+    """Days until a certificate expires, or -1 if it is unreadable."""
+    try:
+        out = openssl("x509", "-in", path, "-noout", "-enddate").stdout.strip().split("=", 1)[1]
+    except (subprocess.CalledProcessError, IndexError, FileNotFoundError):
+        return -1
+    end = datetime.datetime.strptime(out, "%b %d %H:%M:%S %Y %Z").replace(tzinfo=datetime.timezone.utc)
+    return (end - datetime.datetime.now(datetime.timezone.utc)).days
+
+
+def ca_fingerprint():
+    """SHA-256 fingerprint of the CA certificate to import on the Brother."""
+    try:
+        return openssl("x509", "-in", TLS + "/brother-import-ca.crt", "-noout", "-fingerprint", "-sha256").stdout.strip().split("=", 1)[1]
+    except (subprocess.CalledProcessError, IndexError, FileNotFoundError):
+        return "(none)"
+
+
+def ensure_cert(cfg, force_server=False, force_ca=False):
+    """Make sure a server cert for the configured IP/names exists. Returns 'none'|'server'|'ca'."""
+    ca_key, ca_crt = CA_DIR + "/ca.key", TLS + "/brother-import-ca.crt"
+    srv_crt, srv_key = TLS + "/server.crt", TLS + "/server.key"
+    have_ca = os.path.exists(ca_crt)
+    have_ca_key = os.path.exists(ca_key)
+    sans_ok = cert_sans(srv_crt) == wanted_sans(cfg) and os.path.exists(srv_key) and cert_valid_days(srv_crt) > 30
+    if sans_ok and not force_server and not force_ca:
+        if not cfg.tls["keep_ca_key"] and have_ca_key and not DRY:
+            os.unlink(ca_key)
+        return "none"
+    ca_left = cert_valid_days(ca_crt) if have_ca else -1
+    new_ca = force_ca or not have_ca or not have_ca_key or ca_left < 60
+    server_days = cfg.tls["server_days"] if new_ca else min(cfg.tls["server_days"], ca_left)
+    if DRY:
+        print(f"[dry-run] issue server certificate for {sorted(wanted_sans(cfg))}"
+              + (" with a NEW CA (import it on the Brother)" if new_ca else " from the existing CA (no re-import)"))
+        return "ca" if new_ca else "server"
+    bits = str(cfg.tls["key_bits"])
+    ensure_dir(TLS, 0o711)
+    ensure_dir(CA_DIR, 0o700)
+    # Work dir inside the root-only CA dir: a throw-away CA key never leaves it.
+    with tempfile.TemporaryDirectory(dir=CA_DIR, prefix=".work.") as w:
+        if new_ca:
+            info("creating a new local CA")
+            openssl("req", "-x509", "-newkey", "rsa:" + bits, "-nodes", "-sha256",
+                    "-days", str(cfg.tls["ca_days"]), "-keyout", w + "/ca.key", "-out", w + "/ca.crt",
+                    "-subj", f"/CN=brother-scan-ftp local CA {datetime.date.today().isoformat()}",
+                    "-addext", "basicConstraints=critical,CA:TRUE,pathlen:0",
+                    "-addext", "keyUsage=critical,keyCertSign,cRLSign",
+                    "-addext", "subjectKeyIdentifier=hash")
+            cak, cac = w + "/ca.key", w + "/ca.crt"
+        else:
+            cak, cac = ca_key, ca_crt
+        san = ",".join(sorted(wanted_sans(cfg)))
+        openssl("req", "-new", "-newkey", "rsa:" + bits, "-nodes", "-sha256",
+                "-keyout", w + "/server.key", "-out", w + "/server.csr", "-subj", "/CN=" + cfg.server["ip"])
+        with open(w + "/ext.cnf", "w") as fh:
+            fh.write("basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\n"
+                     f"extendedKeyUsage=serverAuth\nsubjectAltName={san}\n"
+                     "subjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid:always\n")
+        openssl("x509", "-req", "-in", w + "/server.csr", "-CA", cac, "-CAkey", cak,
+                "-set_serial", "0x" + secrets.token_hex(16), "-days", str(server_days),
+                "-sha256", "-extfile", w + "/ext.cnf", "-out", w + "/server.crt")
+        openssl("verify", "-CAfile", cac, "-verify_ip", cfg.server["ip"], "-purpose", "sslserver", w + "/server.crt")
+        with open(w + "/server.key", "rb") as fh:
+            write_file(srv_key, fh.read(), 0o600)
+        with open(w + "/server.crt", "rb") as fh:
+            write_file(srv_crt, fh.read(), 0o644)
+        if new_ca:
+            with open(cac, "rb") as fh:
+                write_file(ca_crt, fh.read(), 0o644)
+            subprocess.run(["openssl", "x509", "-in", cac, "-outform", "DER", "-out", TLS + "/brother-import-ca.der"], check=True)
+            os.chmod(TLS + "/brother-import-ca.der", 0o644)
+            if cfg.tls["keep_ca_key"]:
+                with open(cak, "rb") as fh:
+                    write_file(ca_key, fh.read(), 0o600)
+            elif os.path.exists(ca_key):
+                os.unlink(ca_key)
+        elif not cfg.tls["keep_ca_key"] and os.path.exists(ca_key):
+            os.unlink(ca_key)
+    # TemporaryDirectory removal deletes the throw-away CA key when keep_ca_key = false
+    return "ca" if new_ca else "server"
+
+
+# ------------------------------------------------------------------ system changes (root)
+def dpkg_installed(pkg):
+    """True if the Debian package is installed."""
+    r = subprocess.run(["dpkg-query", "-W", "-f=${Status}", pkg], capture_output=True, text=True)
+    return r.returncode == 0 and "install ok installed" in r.stdout
+
+
+def install_package():
+    """Install vsftpd without letting its postinst start the stock daemon."""
+    if not dpkg_installed("vsftpd"):
+        info("installing vsftpd (Ubuntu main) with service start suppressed via policy-rc.d")
+        if os.path.exists(POLICY_RC) and not DRY:
+            die(f"{POLICY_RC} already exists; refusing to touch it")
+        if not DRY:
+            with open(POLICY_RC, "w") as fh:
+                fh.write("#!/bin/sh\n# temporary, created by brother-ftp\nexit 101\n")
+            os.chmod(POLICY_RC, 0o755)
+        try:
+            run(["apt-get", "install", "-y", "--no-install-recommends", "vsftpd"], timeout=900)
+        finally:
+            if not DRY and os.path.exists(POLICY_RC):
+                os.unlink(POLICY_RC)
+    info("disabling and masking the stock vsftpd.service")
+    run(["systemctl", "disable", "--now", "vsftpd.service"], check=False, capture=True)
+    run(["systemctl", "mask", "vsftpd.service"])
+
+
+def ensure_accounts(cfg):
+    """Create the FTP account and vsftpd's helper account; keep the FTP account nologin."""
+    user = cfg.ftp["user"]
+    try:
+        grp.getgrnam(user)
+    except KeyError:
+        run(["groupadd", "--system", user])
+    try:
+        pw = pwd.getpwnam(user)
+        if pw.pw_dir != CHROOT:
+            die(f"user {user} exists with home {pw.pw_dir}, not {CHROOT}; choose another [ftp] user")
+    except KeyError:
+        run(["useradd", "--system", "--gid", user, "--no-user-group", "--home-dir", CHROOT,
+             "--no-create-home", "--shell", "/usr/sbin/nologin",
+             "--comment", "Brother scan-to-FTP upload account", user])
+    try:
+        pwd.getpwnam(NOPRIV_USER)
+    except KeyError:
+        run(["useradd", "--system", "--user-group", "--home-dir", "/nonexistent", "--no-create-home",
+             "--shell", "/usr/sbin/nologin", "--comment", "vsftpd unprivileged helper", NOPRIV_USER])
+    args = usermod_args(user)
+    if args:                     # usermod rewrites /etc/passwd (+ backup /etc/passwd-): only if needed
+        run(["usermod", *args, user])
+
+
+def usermod_args(user):
+    """usermod options that make `user` nologin with no supplementary groups; [] if already so."""
+    try:
+        pw = pwd.getpwnam(user)
+    except KeyError:
+        return []                # just created by useradd (dry-run): already nologin, no groups
+    args = []
+    if pw.pw_shell != "/usr/sbin/nologin":
+        args += ["--shell", "/usr/sbin/nologin"]
+    if any(user in g.gr_mem for g in grp.getgrall()):
+        args += ["--groups", ""]
+    return args
+
+
+def ensure_dirs(cfg, create_dest=True):
+    """Create the data, chroot, inbox mount point, rejected, destination and config directories."""
+    pw, og = owner_info(cfg)
+    ensure_dir(BASE, 0o755)
+    ensure_dir(CHROOT, 0o555)                   # chroot: root-owned, read-only
+    # Mount point of the RAM inbox. Root-owned and read-only on disk, so if the
+    # tmpfs is ever NOT mounted, uploads fail instead of landing on the disk.
+    if not inbox_mounted():
+        ensure_dir(INBOX, 0o555)
+    ensure_dir(REJECT, 0o700, pw.pw_name, og)
+    dest = dest_dir(cfg)
+    if not os.path.isdir(dest):
+        if create_dest:
+            make_dir_as_owner(dest, pw)
+        else:
+            die(f"destination {dest} does not exist; create it or run `sudo brother-ftp apply`")
+    if not DRY:
+        check_dest_writable(dest, pw)
+    ensure_dir(ETC, 0o755)
+    ensure_dir(LIBDIR, 0o755)
+    ensure_dir(TLS, 0o711)
+
+
+def _as_owner(pw):
+    """subprocess kwargs to run as the owner (nothing to switch if we already are the owner)."""
+    if os.geteuid() == pw.pw_uid:
+        return {}
+    return {"user": pw.pw_uid, "group": pw.pw_gid, "extra_groups": []}
+
+
+def _existing_parent(path):
+    """Nearest existing ancestor directory of path."""
+    p = os.path.dirname(path)
+    while p not in ("", "/") and not os.path.isdir(p):
+        p = os.path.dirname(p)
+    return p or "/"
+
+
+def make_dir_as_owner(path, pw):
+    """Create a directory in the owner's home AS the owner: root never creates,
+    chowns or chmods anything inside a user-writable tree (symlink races)."""
+    if DRY:
+        print(f"[dry-run] mkdir -p -m 0700 {path} (as {pw.pw_name})")
+        return
+    r = subprocess.run(["mkdir", "-p", "-m", "0700", "--", path], capture_output=True, text=True,
+                       cwd="/", **_as_owner(pw))
+    if r.returncode != 0:
+        die(f"cannot create the destination {path} as {pw.pw_name} ({r.stderr.strip() or 'mkdir failed'}): "
+            f"{pw.pw_name} needs write access to {_existing_parent(path)}. Create {path} yourself as "
+            f"{pw.pw_name}, or set [delivery] dest to a directory {pw.pw_name} can write.")
+
+
+def check_dest_writable(path, pw):
+    """The mover runs as the owner: refuse now (clearly) instead of failing on every scan later."""
+    r = subprocess.run(["test", "-d", path, "-a", "-w", path, "-a", "-x", path], cwd="/", **_as_owner(pw))
+    if r.returncode != 0:
+        die(f"{pw.pw_name} cannot write to the destination {path}: fix its permissions "
+            f"(e.g. chmod u+rwx {path} as {pw.pw_name}) or set [delivery] dest to another directory.")
+
+
+def pwd_exists(name):
+    """True if a user of this name exists."""
+    try:
+        pwd.getpwnam(name)
+        return True
+    except KeyError:
+        return False
+
+
+def installed_version():
+    """__version__ of the installed copy in LIBDIR; "unknown" if it has none (installed before
+    1.0.0), None if nothing is installed."""
+    try:
+        with open(os.path.join(LIBDIR, "brother-ftp"), encoding="utf-8") as fh:
+            m = re.search(r'^__version__ = "([^"]+)"', fh.read(), re.M)
+    except OSError:
+        return None
+    return m.group(1) if m else "unknown"
+
+
+def code_files(src_dir):
+    """The code files install_code copies, relative to src_dir."""
+    tdir = os.path.join(src_dir, "templates")
+    return ["brother-ftp", "libexec/mover"] + ["templates/" + t for t in sorted(os.listdir(tdir))]
+
+
+def code_drift():
+    """Files that differ between this copy (SRC_DIR) and the installed one (LIBDIR); [] if we
+    ARE the installed copy or nothing is installed yet."""
+    if os.path.realpath(SRC_DIR) == os.path.realpath(LIBDIR) or not os.path.isdir(LIBDIR):
+        return []
+    lib_t = os.path.join(LIBDIR, "templates")
+    names = set(code_files(SRC_DIR)) | ({"templates/" + t for t in os.listdir(lib_t)} if os.path.isdir(lib_t) else set())
+    diff = []
+    for rel in sorted(names):
+        try:
+            with open(os.path.join(SRC_DIR, rel), "rb") as a, open(os.path.join(LIBDIR, rel), "rb") as b:
+                if a.read() != b.read():
+                    diff.append(rel)
+        except OSError:
+            diff.append(rel)
+    return diff
+
+
+# Root commands that render/start from THIS copy's templates while the units run LIBDIR's mover:
+# refused from a checkout that differs from the installed code (stop/uninstall/status only warn).
+DRIFT_REFUSE = {"start", "apply", "update-ip", "rotate-password", "rotate-cert"}
+
+
+def guard_code_version(cmd, update_code=False):
+    """Refuse (or warn about) a root command run from a copy that differs from LIBDIR."""
+    if cmd == "install" or (cmd == "apply" and update_code):
+        return                      # these copy this checkout to LIBDIR first
+    diff = code_drift()
+    if not diff:
+        return
+    msg = (f"this copy ({SRC_DIR}) differs from the installed code in {LIBDIR} ({', '.join(diff)}). "
+           f"Use the installed command `sudo {SBIN_LINK} {cmd}`, or install this version first with "
+           f"`sudo {os.path.join(SRC_DIR, 'brother-ftp')} apply --update-code`.")
+    if cmd in DRIFT_REFUSE and not DRY:
+        die(msg)
+    warn(msg)
+
+
+def install_code():
+    """Copy this tool, templates and mover to LIBDIR so root never runs code from $HOME."""
+    if os.path.realpath(SRC_DIR) == os.path.realpath(LIBDIR):
+        return
+    for rel in code_files(SRC_DIR):
+        src, dst = os.path.join(SRC_DIR, rel), os.path.join(LIBDIR, rel)
+        ensure_dir(os.path.dirname(dst), 0o755)
+        with open(src, "rb") as fh:
+            write_file(dst, fh.read(), 0o755 if rel in ("brother-ftp", "libexec/mover") else 0o644)
+    tdir = os.path.join(LIBDIR, "templates")
+    if os.path.isdir(tdir):
+        for stale in sorted(set(os.listdir(tdir)) - set(os.listdir(TEMPLATES))):
+            run(["rm", "-f", os.path.join(tdir, stale)])
+    if not DRY:
+        if os.path.islink(SBIN_LINK) or not os.path.exists(SBIN_LINK):
+            if os.path.islink(SBIN_LINK):
+                os.unlink(SBIN_LINK)
+            os.symlink(LIBDIR + "/brother-ftp", SBIN_LINK)
+    else:
+        print(f"[dry-run] symlink {SBIN_LINK} -> {LIBDIR}/brother-ftp")
+
+
+def ufw_active():
+    """True if ufw reports 'Status: active'."""
+    r = run(["ufw", "status"], check=False, capture=True, mutate=False)
+    return r.returncode == 0 and re.search(r"^Status: active", r.stdout or "", re.M) is not None
+
+
+def ufw_ours():
+    """Our rules (comment UFW_COMMENT) as argv specs, from `ufw show added`, which lists the
+    stored rules whether ufw is active or not (`ufw status` shows none while inactive)."""
+    r = run(["ufw", "show", "added"], check=False, capture=True, mutate=False)
+    specs = []
+    for line in (r.stdout or "").splitlines():
+        line = line.strip()
+        if line.startswith("ufw ") and line.endswith(f"comment '{UFW_COMMENT}'"):
+            try:
+                specs.append(shlex.split(line)[1:])
+            except ValueError:
+                pass
+    return specs
+
+
+def ufw_remove_ours(specs=None):
+    """Delete every rule commented UFW_COMMENT (works with ufw inactive too). Returns how many."""
+    specs = ufw_ours() if specs is None else specs
+    for spec in specs:
+        info("ufw: removing rule: ufw " + " ".join(_q(a) for a in spec))
+        run(["ufw", "delete", *spec], check=False)
+    return len(specs)
+
+
+def ufw_sync(cfg):
+    """Keep exactly one allow rule while ufw is active, none otherwise. True if anything changed."""
+    have = shutil.which("ufw") is not None
+    if not cfg.firewall["ufw"]:
+        # ufw = false: no rule of ours may stay behind from an earlier ufw = true
+        return have and ufw_remove_ours() > 0
+    ports = f"{cfg.ftp['port']},{cfg.ftp['pasv_min']}:{cfg.ftp['pasv_max']}"
+    allow = ["ufw", "allow", "proto", "tcp", "from", cfg.scanner["ip"], "to", cfg.server["ip"],
+             "port", ports, "comment", UFW_COMMENT]
+    if DRY and os.geteuid() != 0:
+        print(f"[dry-run] ufw: delete rules commented '{UFW_COMMENT}' unless identical, then:")
+        run(allow)
+        return True
+    if not have:
+        warn("ufw is not installed; relying on listen_address + systemd IPAddressAllow only")
+        return False
+    # the form `ufw show added` prints for the rule we add
+    want = ["allow", "from", cfg.scanner["ip"], "to", cfg.server["ip"], "port", ports, "proto", "tcp",
+            "comment", UFW_COMMENT]
+    rules, active = ufw_ours(), ufw_active()
+    if active and rules == [want]:
+        return False
+    removed = ufw_remove_ours(rules)
+    if not active:
+        # a stale rule would silently become live when ufw is enabled later
+        warn("ufw is not active; relying on listen_address + systemd IPAddressAllow only"
+             + (" (removed our stored rule(s))" if removed else ""))
+        return removed > 0
+    info(f"ufw: allow {cfg.scanner['ip']} -> {cfg.server['ip']} tcp/{ports}")
+    run(allow)
+    return True
+
+
+def inbox_mounted():
+    """True if something is mounted exactly on INBOX (readable without root)."""
+    try:
+        with open("/proc/self/mountinfo") as fh:
+            for line in fh:
+                f = line.split()
+                if len(f) > 4 and f[4].replace("\\040", " ") == INBOX:
+                    return True
+    except OSError:
+        pass
+    return False
+
+
+def unit_state(u):
+    """ActiveState of a unit ('inactive' if it is not loaded at all). Works unprivileged."""
+    r = subprocess.run(["systemctl", "show", "-p", "ActiveState", "--value", u],
+                       capture_output=True, text=True)
+    return (r.stdout.strip() or "inactive") if r.returncode == 0 else "unknown"
+
+
+def unit_active(u):
+    """True if the unit is active, activating or reloading."""
+    return unit_state(u) in ("active", "activating", "reloading")
+
+
+def mover_units(cfg):
+    """The mover's transient units for the configured mover_trigger."""
+    return ([MOVER_UNIT + ".path"] if cfg.delivery["mover_trigger"] == "path" else []) + [MOVER_UNIT + ".service"]
+
+
+def all_runtime_units():
+    """Every transient unit that `start` or `stop` can create."""
+    return [FTP_UNIT, MOVER_UNIT + ".path", MOVER_UNIT + ".service", PARK_UNIT]
+
+
+def running_units():
+    """The transient units that are active now."""
+    return [u for u in all_runtime_units() if unit_active(u)]
+
+
+def ensure_stock_masked():
+    """Mask the package's own vsftpd.service if it is not masked."""
+    r = subprocess.run(["systemctl", "is-enabled", "vsftpd.service"], capture_output=True, text=True)
+    if r.stdout.strip() != "masked":
+        warn("stock vsftpd.service is not masked; masking it")
+        run(["systemctl", "disable", "--now", "vsftpd.service"], check=False, capture=True)
+        run(["systemctl", "mask", "vsftpd.service"])
+
+
+def sync(cfg, create_dest=True):
+    """Render + write the persistent files, sync cert + firewall. Starts nothing. Idempotent."""
+    ensure_accounts(cfg)
+    ensure_dirs(cfg, create_dest)
+    uid, gid = ftp_ids(cfg)
+    files = render_all(cfg, uid if uid is not None else 0, gid if gid is not None else 0)
+    if not os.path.isdir(os.path.dirname(SSHD_SNIPPET)):
+        files.pop(SSHD_SNIPPET)
+    changed = [p for p, (c, m) in files.items() if write_file(p, c, m)]
+    cert = ensure_cert(cfg)
+    fw = ufw_sync(cfg)
+    ensure_stock_masked()
+    for p in changed:
+        info("updated " + p)
+    if cert == "ca":
+        warn("a NEW CA certificate was created: import it on the Brother "
+             f"({TLS}/brother-import-ca.crt, SHA-256 {ca_fingerprint()})")
+    elif cert == "server":
+        info("server certificate re-issued by the existing CA (no change needed on the Brother)")
+    return {"changed": changed, "cert": cert, "firewall": fw}
+
+
+def ip_gate(cfg, update_ip=False, skip_scanner_check=False):
+    """The strict check `start` runs first. Returns cfg (updated only if update_ip)."""
+    det = detect(cfg)
+    for n in det["notes"]:
+        info(n)
+    if not det["server_ip"]:
+        die("refusing to start: " + "; ".join(det["errors"]))
+    changes = {}
+    if det["server_ip"] != cfg.server["ip"]:
+        changes[("server", "ip")] = det["server_ip"]
+    if not det["scanner_ip"]:
+        if not skip_scanner_check:
+            die("refusing to start: scanner not verified (" + "; ".join(det["errors"]) + "). "
+                "Switch the scanner on / wake it and retry, or use "
+                f"`sudo brother-ftp start --skip-scanner-check` to allow ONLY the configured "
+                f"{cfg.scanner['ip']} without verification.")
+        warn(f"scanner not verified; allowing only the configured {cfg.scanner['ip']} (--skip-scanner-check)")
+    elif det["scanner_ip"] != cfg.scanner["ip"]:
+        changes[("scanner", "ip")] = det["scanner_ip"]
+    if not changes:
+        info(f"IP check OK: scanner {cfg.scanner['ip']}"
+             f"{' (MAC verified)' if det['scanner_ip'] else ' (unverified)'}, server {cfg.server['ip']}")
+        return cfg
+    desc = ", ".join(f"{s}.ip {getattr(cfg, s)['ip']} -> {v}" for (s, _), v in changes.items())
+    if not update_ip:
+        die(f"refusing to start: IP change detected ({desc}). Run `sudo brother-ftp update-ip` "
+            "first, or `sudo brother-ftp start --update-ip`.", EXIT_CHANGED)
+    return apply_ip_changes(cfg, changes, desc)
+
+
+def apply_ip_changes(cfg, changes, desc):
+    """Write verified IP changes into the config file and re-sync. Returns the new config."""
+    warn(f"applying IP change: {desc}")
+    update_config_file(cfg.path, changes)
+    cfg = load_config(cfg.path) if not DRY else _patched(cfg, changes)
+    sync(cfg)
+    if ("server", "ip") in changes:
+        warn(f"ACTION NEEDED on the Brother: set the Scan to FTP profile's Host Address to "
+             f"{cfg.server['ip']} (unless it uses a host name: {', '.join(cfg.server['cert_names']) or 'none configured'})")
+    return cfg
+
+
+def _patched(cfg, changes):
+    """Copy of cfg with changes applied in memory only (for --dry-run)."""
+    raw = {k: dict(v) for k, v in cfg.raw.items()}
+    for (s, k), v in changes.items():
+        raw[s][k] = v
+    return Cfg(raw, cfg.path)
+
+
+def check_installed():
+    """Exit unless the files that `start` needs are installed."""
+    missing = [p for p in ("/usr/sbin/vsftpd", ETC + "/vsftpd.conf", TLS + "/server.crt",
+                           "/etc/pam.d/brother-scan-ftp", LIBDIR + "/libexec/mover") if not os.path.exists(p)]
+    if missing and not DRY:
+        die("not installed (missing " + ", ".join(missing) + "); run `sudo ./brother-ftp install` first")
+
+
+def launch(cfg):
+    """Mount the RAM inbox and create the transient units (after ip_gate + sync)."""
+    uid, gid = ftp_ids(cfg)
+    if uid is None:
+        if not DRY:
+            die(f"user {cfg.ftp['user']} does not exist; run install")
+        uid = gid = "UID"
+    run(["systemctl", "reset-failed", *all_runtime_units()], check=False, capture=True)
+    try:
+        for argv in start_plan(cfg, uid, gid):
+            if argv[0] == "mount" and inbox_mounted():
+                warn(f"{INBOX} is already mounted; reusing it")
+                continue
+            run(argv)
+        if not DRY:
+            time.sleep(1)
+            if not unit_active(FTP_UNIT):
+                die(f"{FTP_UNIT} did not stay up: journalctl -u brother-scan-ftp -n 50")
+            ss = subprocess.run(["ss", "-Hltn", f"sport = :{cfg.ftp['port']}"], capture_output=True, text=True).stdout
+            if f"{cfg.server['ip']}:{cfg.ftp['port']}" not in ss:
+                die(f"vsftpd is not listening on {cfg.server['ip']}:{cfg.ftp['port']}")
+            if unit_active("vsftpd.service"):
+                die("the stock vsftpd.service is running although it should be masked")
+    except BaseException:
+        if not DRY:
+            warn("start failed; rolling back")
+            shutdown(cfg, drain=False)
+        raise
+    info(f"{'[dry-run] would be ' if DRY else ''}running: {FTP_UNIT} (vsftpd on {cfg.server['ip']}:{cfg.ftp['port']}, only {cfg.scanner['ip']} "
+         f"allowed) and {' + '.join(mover_units(cfg))}; RAM inbox {cfg.ftp['inbox_size']} at {INBOX}")
+
+
+def inbox_entries():
+    """Names in the inbox ([] if it cannot be read)."""
+    try:
+        return os.listdir(INBOX)
+    except OSError:
+        return []
+
+
+def shutdown(cfg, drain=True):
+    """Stop the transient units, park leftovers in REJECT, unmount the inbox, remove RUNDIR."""
+    if unit_active(FTP_UNIT) or unit_state(FTP_UNIT) == "failed":
+        run(["systemctl", "stop", FTP_UNIT], check=False)
+    if drain and inbox_mounted() and inbox_entries() and not DRY:
+        limit = time.time() + cfg.delivery["quiet_secs"] + 30
+        info(f"waiting up to {cfg.delivery['quiet_secs'] + 30}s for the mover to drain the inbox")
+        if cfg.delivery["mover_trigger"] == "path" and unit_active(MOVER_UNIT + ".path"):
+            run(["systemctl", "start", "--no-block", MOVER_UNIT + ".service"], check=False, capture=True)
+        while inbox_entries() and time.time() < limit:
+            time.sleep(2)
+    for u in (MOVER_UNIT + ".path", MOVER_UNIT + ".service"):
+        if unit_state(u) not in ("inactive", "unknown"):
+            run(["systemctl", "stop", u], check=False)
+    run(["systemctl", "reset-failed", *all_runtime_units()], check=False, capture=True)
+    if inbox_mounted():
+        left = inbox_entries()
+        if left:
+            warn(f"{len(left)} unfinished upload(s) left in the inbox; parking them in {REJECT} "
+                 f"(within reject_max_mb/reject_max_files)")
+            uid, gid = ftp_ids(cfg)
+            if uid is None and DRY:
+                uid = gid = "UID"
+            if uid is None:
+                warn("FTP user missing; unfinished uploads are discarded with the inbox")
+            else:
+                r = run(park_plan(cfg, uid, gid), check=False, timeout=900)
+                if not DRY and (r.returncode != 0 or inbox_entries()):
+                    warn(f"could not park every unfinished upload (journalctl -u {PARK_UNIT}); "
+                         "the rest is discarded with the inbox")
+        run(["umount", INBOX])
+    if os.path.lexists(RUNDIR):
+        run(["rm", "-rf", "--one-file-system", RUNDIR])
+
+
+def set_password(cfg, force=False):
+    """Set a random 24-character FTP password unless one is set (or force). Returns it, or None."""
+    user = cfg.ftp["user"]
+    st = subprocess.run(["passwd", "-S", user], capture_output=True, text=True).stdout.split()
+    if not force and len(st) > 1 and st[1] == "P":
+        return None
+    pw = "".join(secrets.choice(string.ascii_letters + string.digits) for _ in range(24))
+    if DRY:
+        print(f"[dry-run] chpasswd {user} (new random 24-char password)")
+        return "(would be generated)"
+    subprocess.run(["chpasswd"], input=f"{user}:{pw}\n", text=True, check=True)
+    return pw
+
+
+def brother_summary(cfg, password):
+    """The settings to enter in the Brother's web interface, as text."""
+    host = cfg.server["ip"]
+    names = ", ".join(cfg.server["cert_names"]) or "-"
+    return f"""
+1. Import the CA on the Brother (https://{cfg.scanner['ip']} -> Network -> Security -> CA Certificate):
+  {TLS}/brother-import-ca.crt  (PEM)  or  {TLS}/brother-import-ca.der  (DER)
+  {TLS} cannot be listed (mode 0711), so copy the file out by its exact path first:
+    cp {TLS}/brother-import-ca.crt ~/
+  SHA-256 fingerprint: {ca_fingerprint()}
+2. Scan -> Scan to FTP/SFTP/Network/SharePoint: set a free profile to FTP, Submit. Then
+   Scan -> Scan to FTP/SFTP/Network/SharePoint Profile -> that profile:
+  Host Address   : {host}      (or one of: {names}, if the Brother's DNS resolves it)
+  Port Number    : {cfg.ftp['port']}
+  Username       : {cfg.ftp['user']}
+  Password       : {password or '(unchanged; sudo brother-ftp rotate-password to set a new one)'}
+  SSL/TLS        : TLS (Explicit Mode)   -- NOT "SSL (Implicit Mode)": that only times out
+  Verify Server Certificate: on (the imported CA)
+  Store Directory: inbox
+  Passive Mode   : On
+Scans are delivered to: {dest_dir(cfg)}
+Before scanning (again after every reboot): sudo brother-ftp start     afterwards: sudo brother-ftp stop
+Logs: journalctl -u brother-scan-ftp -u brother-scan-mover -f
+"""
+
+
+# ------------------------------------------------------------------ commands
+def cmd_check(a):
+    """`check`: validate a config file and report placeholders still left."""
+    cfg = load_config(a.config)
+    print(f"{a.config}: OK")
+    left = example_values_left(cfg)
+    if left:
+        print(f"  note: {', '.join(left)} still have the example values; edit them before `install`")
+    try:
+        print(f"  delivery to {dest_dir(cfg)} as {cfg.delivery['owner']}")
+    except ConfigError as e:
+        print(f"  note: {e}")
+    return 0
+
+
+def cmd_render(a):
+    """`render`: write every generated file and the start plan into --out."""
+    cfg = load_config(a.config)
+    if "auto" in (cfg.scanner["ip"], cfg.server["ip"]):
+        det = detect(cfg)
+        for n in det["notes"]:
+            info(n)
+        if det["errors"]:
+            die("; ".join(det["errors"]))
+        cfg.scanner["ip"], cfg.server["ip"] = det["scanner_ip"], det["server_ip"]
+    uid, gid = ftp_ids(cfg)
+    uid, gid = (uid or 998), (gid or 998)
+    files = render_all(cfg, uid, gid)
+
+    def fmt(argv):
+        """One argv as a readable shell command (one systemd-run option per line)."""
+        out = _q(argv[0])
+        for x in argv[1:]:
+            out += (" \\\n    " if x.startswith("--") and argv[0] == "systemd-run" else " ") + _q(x)
+        return out
+    plan = "\n\n".join(fmt(argv) for argv in start_plan(cfg, uid, gid))
+    out = {os.path.join(a.out, path.lstrip("/")): cm for path, cm in files.items()}
+    out[os.path.join(a.out, "start-plan.sh")] = (
+        "# What `sudo brother-ftp start` runs after the IP check and file sync (for review).\n"
+        "# Every unit below is transient: it lives in /run/systemd/transient and is gone\n"
+        "# after `brother-ftp stop` or a reboot.\n" + plan + "\n", 0o644)
+    for dst, (content, mode) in sorted(out.items()):
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        with open(dst, "w") as fh:
+            fh.write(content)
+        os.chmod(dst, mode)
+        print(dst)
+    return 0
+
+
+def cmd_detect(a):
+    """`detect`: find the scanner and server IPs and write verified values into the config file
+    (plus [delivery] owner while it is the example placeholder)."""
+    cfg = load_config(a.config)
+    det = detect(cfg)
+    for n in det["notes"]:
+        print("  " + n)
+    print(f"server  : {det['server_ip'] or '?'} on {det['iface'] or '?'} ({det['server_net'] or '?'})"
+          f"   configured: {cfg.server['ip']}")
+    print(f"scanner : {det['scanner_ip'] or '?'} (MAC {cfg.scanner['mac']})   configured: {cfg.scanner['ip']}")
+    for e in det["errors"]:
+        warn(e)
+    changes = {}
+    for sec, val in (("server", det["server_ip"]), ("scanner", det["scanner_ip"])):
+        if val and val != getattr(cfg, sec)["ip"]:
+            changes[(sec, "ip")] = val
+    user = login_user()
+    if cfg.delivery["owner"] == EXAMPLE_VALUES[("delivery", "owner")] and user:
+        changes[("delivery", "owner")] = user
+    if not changes:
+        info(f"no verified change to write to {a.config}" if det["errors"] else f"{a.config} is up to date")
+    elif a.no_write:
+        info("not written (--no-write): " + ", ".join(f"{s}.{k} = {v}" for (s, k), v in changes.items()))
+    elif os.path.realpath(a.config) == os.path.realpath(DEFAULT_CONFIG):
+        warn(f"{a.config} is the installed config and is not changed by detect; "
+             "apply IP changes with `sudo brother-ftp update-ip`")
+    elif os.path.basename(os.path.realpath(a.config)) == "config.example.toml":
+        warn(f"{a.config} is the shipped example and is not changed; "
+             "copy it to config.toml, set [scanner] mac and run detect again")
+    elif write_local_config(a.config, changes):
+        info(f"wrote {', '.join(f'{s}.{k}' for s, k in changes)} to {a.config} "
+             f"(mode 0600; previous version in {a.config}.bak)")
+    return 1 if det["errors"] else 0
+
+
+def cmd_install(a):
+    """`install`: install the package, accounts, code and files; print the Brother settings."""
+    need_root()
+    src = a.config
+    if os.path.exists(DEFAULT_CONFIG) and os.path.realpath(src) != os.path.realpath(DEFAULT_CONFIG):
+        if not a.replace_config:
+            info(f"{DEFAULT_CONFIG} already exists and is the source of truth; using it "
+                 f"(pass --replace-config to overwrite it with {src})")
+            src = DEFAULT_CONFIG
+    cfg = load_config(src)
+    left = example_values_left(cfg)
+    if left:
+        die(f"{src}: {', '.join(left)} still have the example values. Copy config.example.toml to "
+            "config.toml, set your scanner's MAC and your login name (see README, Quick start), then retry.")
+    owner_info(cfg)
+    det = detect(cfg)
+    for n in det["notes"]:
+        info(n)
+    if not det["server_ip"]:
+        die("; ".join(det["errors"]))
+    if not det["scanner_ip"]:
+        if cfg.scanner["ip"] == "auto":
+            die("; ".join(det["errors"]) + ' -- switch the scanner on, or put its IP into [scanner] ip')
+        warn("; ".join(det["errors"]) + f"; continuing with configured scanner ip {cfg.scanner['ip']} (unverified)")
+        det["scanner_ip"] = cfg.scanner["ip"]
+    changes = {}
+    for sec, key, val in (("scanner", "ip", det["scanner_ip"]), ("server", "ip", det["server_ip"])):
+        cur = getattr(cfg, sec)["ip"]
+        if cur == "auto":
+            changes[(sec, key)] = val
+        elif cur != val:
+            die(f"[{sec}] ip = {cur} in {src}, but detected {val}. "
+                + ("Run: sudo brother-ftp update-ip" if src == DEFAULT_CONFIG
+                   else f"Run `./brother-ftp detect -c {src}` to update it, or set it to \"auto\"."))
+    install_package()
+    ensure_dir(ETC, 0o755)
+    with open(src) as fh:
+        text = fh.read()
+    for (sec, key), val in changes.items():
+        text = set_toml_value(text, sec, key, val)
+    write_file(DEFAULT_CONFIG, text, 0o644)
+    if DRY:
+        cfg = Cfg(validate(tomllib.loads(text)), DEFAULT_CONFIG)
+    else:
+        cfg = load_config(DEFAULT_CONFIG)
+    install_code()
+    sync(cfg)
+    pw = set_password(cfg, force=a.rotate_password)
+    print(brother_summary(cfg, pw))
+    return 0
+
+
+def cmd_start(a):
+    """`start`: IP check, file sync, then mount the inbox and start the transient units."""
+    need_root()
+    cfg = load_config(a.config)
+    check_installed()
+    up = running_units()
+    if up:
+        if FTP_UNIT in up and inbox_mounted() and all(u in up for u in mover_units(cfg)[:1]):
+            info("already running (" + ", ".join(up) + "); `sudo brother-ftp stop` first to restart")
+            return 0
+        die("partially running (" + ", ".join(up) + "); run `sudo brother-ftp stop` first")
+    cfg = ip_gate(cfg, update_ip=a.update_ip, skip_scanner_check=a.skip_scanner_check)
+    sync(cfg, create_dest=False)
+    launch(cfg)
+    return 0
+
+
+def cmd_stop(a):
+    """`stop`: stop the transient units, park unfinished uploads, unmount the inbox."""
+    need_root()
+    cfg = load_config(a.config)
+    if not running_units() and not inbox_mounted() and not os.path.lexists(RUNDIR):
+        info("not running")
+        run(["systemctl", "reset-failed", *all_runtime_units()], check=False, capture=True)
+        return 0
+    shutdown(cfg, drain=not a.no_drain)
+    info("stopped; nothing of brother-scan-ftp is running or mounted")
+    return 0
+
+
+def restart_if_running(cfg, why):
+    """Stop and start again if anything is running or mounted."""
+    if running_units() or inbox_mounted():
+        info(f"restarting ({why})")
+        shutdown(cfg)
+        launch(cfg)
+
+
+def cmd_apply(a):
+    """`apply`: re-render after a config change (and --update-code); restart if running."""
+    need_root()
+    cfg = load_config(a.config)
+    if a.update_code:
+        install_code()
+    r = sync(cfg)
+    if r["changed"] or r["cert"] != "none" or r["firewall"] or a.update_code:
+        restart_if_running(cfg, "configuration changed")
+    print(brother_summary(cfg, None))
+    return 0
+
+
+def cmd_update_ip(a):
+    """`update-ip`: re-detect the IPs; report (--check) or apply a verified change."""
+    cfg = load_config(a.config)
+    det = detect(cfg)
+    for n in det["notes"]:
+        info(n)
+    if det["errors"]:
+        # Nothing verified -> never change anything.
+        for e in det["errors"]:
+            log("not changing anything: " + e, 3)
+        return 1
+    changes = {}
+    if det["server_ip"] != cfg.server["ip"]:
+        changes[("server", "ip")] = det["server_ip"]
+    if det["scanner_ip"] != cfg.scanner["ip"]:
+        changes[("scanner", "ip")] = det["scanner_ip"]
+    if not changes:
+        info(f"no change: scanner {cfg.scanner['ip']} (MAC verified), server {cfg.server['ip']}")
+        return 0
+    desc = ", ".join(f"{s}.ip {getattr(cfg, s)['ip']} -> {v}" for (s, _), v in changes.items())
+    if a.check:
+        warn(f"IP change detected (not applied): {desc}. Apply with: sudo brother-ftp update-ip")
+        return EXIT_CHANGED
+    need_root()
+    cfg = apply_ip_changes(cfg, changes, desc)
+    restart_if_running(cfg, "IP change")
+    return 0
+
+
+def cmd_status(a):
+    """`status`: print versions, unit states, mount, listener, IPs and certificate."""
+    cfg = load_config(a.config)
+    print(f"version : {__version__} (installed: {installed_version() or 'not installed'})")
+    print(f"config  : {a.config}")
+    for u in all_runtime_units():
+        if u in mover_units(cfg) or u == FTP_UNIT:
+            print(f"unit    : {u:30s} {unit_state(u)}   (transient)")
+    r = subprocess.run(["systemctl", "is-enabled", "vsftpd.service"], capture_output=True, text=True)
+    print(f"unit    : {'vsftpd.service (stock)':30s} {unit_state('vsftpd.service')}, {r.stdout.strip() or 'not installed'}")
+    print(f"inbox   : {INBOX} {'mounted (tmpfs)' if inbox_mounted() else 'not mounted'}")
+    ss = subprocess.run(["ss", "-Hltn", f"sport = :{cfg.ftp['port']}"], capture_output=True, text=True).stdout.split()
+    print(f"listen  : {', '.join(x for x in ss if x.endswith(':' + str(cfg.ftp['port']))) or 'nothing on port ' + str(cfg.ftp['port'])}")
+    if not a.no_detect:
+        det = detect(cfg)
+        flag = lambda conf, d: "OK" if conf == d else f"CHANGED -> {d or 'not found'}"
+        print(f"server  : {cfg.server['ip']} on {det['iface'] or cfg.server['interface']}  [{flag(cfg.server['ip'], det['server_ip'])}]")
+        print(f"scanner : {cfg.scanner['ip']} MAC {cfg.scanner['mac']}  [{flag(cfg.scanner['ip'], det['scanner_ip'])}]")
+        for n in det["notes"]:
+            print("          " + n)
+    sans = cert_sans(TLS + "/server.crt")
+    if sans is not None:
+        print(f"cert    : SAN {sorted(sans)}, {cert_valid_days(TLS + '/server.crt')} days left, "
+              f"matches config: {sans == wanted_sans(cfg)}")
+        print(f"CA      : SHA-256 {ca_fingerprint()}, CA key kept: {os.path.exists(CA_DIR + '/ca.key') if os.access(CA_DIR, os.R_OK) else '(need root to see)'}")
+    try:
+        print(f"delivery: {dest_dir(cfg)}")
+    except ConfigError as e:
+        print(f"delivery: {e}")
+    return 0
+
+
+def cmd_rotate_password(a):
+    """`rotate-password`: set and print a new FTP password."""
+    need_root()
+    cfg = load_config(a.config)
+    pw = set_password(cfg, force=True)
+    print(f"new password for {cfg.ftp['user']}: {pw}\nEnter it in the Brother's Scan to FTP profile.")
+    return 0
+
+
+def rotate_cert_notice(cfg, new_ca, have_ca_key):
+    """Warning for `rotate-cert` when it will also create a new CA, worded for the actual reason."""
+    if new_ca or have_ca_key:
+        return None
+    if cfg.tls["keep_ca_key"]:
+        return (f"the CA key ({CA_DIR}/ca.key) is missing although [tls] keep_ca_key = true, so a NEW CA "
+                "is created as well (its key is kept from now on); it must be imported on the Brother again")
+    return ("no CA key is kept ([tls] keep_ca_key = false), so a NEW CA is created as well; "
+            "it must be imported on the Brother again")
+
+
+def cmd_rotate_cert(a):
+    """`rotate-cert`: re-issue the server certificate (and the CA if needed)."""
+    need_root()
+    cfg = load_config(a.config)
+    note = rotate_cert_notice(cfg, a.new_ca, os.path.exists(CA_DIR + "/ca.key"))
+    if note:
+        warn(note)
+    r = ensure_cert(cfg, force_server=True, force_ca=a.new_ca)
+    if unit_active(FTP_UNIT):
+        run(["systemctl", "restart", FTP_UNIT])
+    if r == "ca":
+        warn(f"NEW CA: import {TLS}/brother-import-ca.crt on the Brother (SHA-256 {ca_fingerprint()})")
+    return 0
+
+
+def cmd_uninstall(a):
+    """Reverses everything listed in PATHS.md (same order as its removal section)."""
+    need_root()
+    cfg = None
+    try:
+        cfg = load_config(a.config)
+    except (ConfigError, SystemExit):
+        pass
+    user = cfg.ftp["user"] if cfg else "scanftp"
+    # 1. runtime state (transient units, tmpfs inbox, /run dir)
+    if cfg:
+        if running_units() or inbox_mounted() or os.path.lexists(RUNDIR):
+            info("stopping")
+            shutdown(cfg)
+    else:
+        for u in all_runtime_units():
+            run(["systemctl", "stop", u], check=False, capture=True)
+        if inbox_mounted():
+            run(["umount", INBOX])
+        run(["rm", "-rf", "--one-file-system", RUNDIR])
+    run(["systemctl", "reset-failed", *all_runtime_units()], check=False, capture=True)
+    # 2. firewall rule(s)
+    if shutil.which("ufw"):
+        if DRY and os.geteuid() != 0:
+            print(f"[dry-run] ufw delete <every rule shown by `ufw show added` with comment '{UFW_COMMENT}'>")
+        else:
+            ufw_remove_ours()          # active or not: stored rules are removed either way
+    # 3. files outside the tree dirs
+    for p in ("/etc/pam.d/brother-scan-ftp", SSHD_SNIPPET, SBIN_LINK):
+        if os.path.lexists(p):
+            run(["rm", "-f", p])
+    # 4. accounts
+    for u in (user, NOPRIV_USER):
+        if pwd_exists(u):
+            run(["userdel", u])
+    for g in (NOPRIV_USER, user):
+        try:
+            grp.getgrnam(g)
+            run(["groupdel", g])
+        except KeyError:
+            pass
+    # 5. config/keys and code
+    info(f"removing {ETC} (config, TLS keys) and {LIBDIR}")
+    run(["rm", "-rf", "--one-file-system", ETC, LIBDIR])
+    # 6. data dirs
+    if a.purge_data:
+        run(["rm", "-rf", "--one-file-system", BASE])
+    else:
+        info(f"kept {BASE} (rejected uploads in {REJECT}); --purge-data deletes it")
+    # 7. package (+ its mask)
+    if a.purge_package:
+        run(["systemctl", "unmask", "vsftpd.service"])
+        if not DRY:
+            if os.path.exists(POLICY_RC):
+                die(f"{POLICY_RC} exists; purge vsftpd manually")
+            with open(POLICY_RC, "w") as fh:
+                fh.write("#!/bin/sh\nexit 101\n")
+            os.chmod(POLICY_RC, 0o755)
+        try:
+            run(["apt-get", "purge", "-y", "vsftpd"], timeout=900)
+        finally:
+            if not DRY and os.path.exists(POLICY_RC):
+                os.unlink(POLICY_RC)
+    else:
+        info("vsftpd package kept (stock service stays masked); --purge-package removes it")
+    if not DRY:
+        try:
+            os.unlink(LOCK_FILE)     # still held (flock on the open fd) until we exit
+        except FileNotFoundError:
+            pass
+    info("done. Delivered scans in the destination were not touched. Delete the FTP profile "
+         "and the imported CA on the Brother. See PATHS.md for the full list.")
+    return 0
+
+
+def main(argv=None):
+    """Parse the command line and run the command. Returns the exit code."""
+    global DRY
+    p = argparse.ArgumentParser(prog="brother-ftp", description=__doc__.split("\n\n")[0],
+                                formatter_class=argparse.RawDescriptionHelpFormatter, epilog=__doc__.split("\n\n", 2)[2])
+    p.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    def add(name, fn, help, cfg_default=DEFAULT_CONFIG):
+        """Add a command with the common --config and --dry-run options."""
+        sp = sub.add_parser(name, help=help)
+        sp.add_argument("--config", "-c", default=cfg_default, help=f"config file (default {cfg_default})")
+        sp.add_argument("--dry-run", "-n", action="store_true", help="print what would change, change nothing")
+        sp.set_defaults(fn=fn)
+        return sp
+
+    # In a checkout: ./config.toml (your copy of config.example.toml), else the example itself
+    # (check/render work on it; install refuses its placeholders). The installed copy in
+    # LIBDIR has neither and uses /etc.
+    repo_cfg = next((p for p in (os.path.join(SRC_DIR, n) for n in ("config.toml", "config.example.toml"))
+                     if os.path.exists(p)), DEFAULT_CONFIG)
+    sp = add("render", cmd_render, "write the generated files and the start plan into a directory", repo_cfg)
+    sp.add_argument("--out", required=True, metavar="DIR", help="output directory")
+    add("check", cmd_check, "validate a config file", repo_cfg)
+    sp = add("detect", cmd_detect, "find the scanner (verified by MAC) and this PC's IP and write "
+             "them into the config file", repo_cfg)
+    sp.add_argument("--no-write", action="store_true", help="only print the detected values")
+    sp = add("install", cmd_install, "install the package, accounts and files (starts nothing)", repo_cfg)
+    sp.add_argument("--replace-config", action="store_true", help=f"overwrite an existing {DEFAULT_CONFIG}")
+    sp.add_argument("--rotate-password", action="store_true", help="set a new FTP password even if one is set")
+    sp = add("start", cmd_start, "check the IPs, mount the RAM inbox, start vsftpd and the mover")
+    sp.add_argument("--update-ip", action="store_true", help="if the IP check finds a verified change, apply it and start")
+    sp.add_argument("--skip-scanner-check", action="store_true",
+                    help="start even if the scanner cannot be verified (allows only the configured scanner IP)")
+    sp = add("stop", cmd_stop, "stop everything, park unfinished uploads, unmount the inbox")
+    sp.add_argument("--no-drain", action="store_true", help="do not wait for the mover to finish first")
+    sp = add("status", cmd_status, "show the running state, IPs and certificate (unprivileged)",
+             DEFAULT_CONFIG if os.path.exists(DEFAULT_CONFIG) else repo_cfg)
+    sp.add_argument("--no-detect", action="store_true", help="skip the network lookup of the scanner")
+    sp = add("apply", cmd_apply, "re-render after editing config.toml (restarts if running)")
+    sp.add_argument("--update-code", action="store_true", help=f"also refresh {LIBDIR} from this checkout")
+    sp = add("update-ip", cmd_update_ip, "re-detect the IPs and apply a verified change")
+    sp.add_argument("--check", action="store_true", help=f"report only; exit {EXIT_CHANGED} if something changed")
+    add("rotate-password", cmd_rotate_password, "set a new random FTP password")
+    sp = add("rotate-cert", cmd_rotate_cert, "re-issue the server certificate "
+             "(with keep_ca_key = false this always means a new CA to import)")
+    sp.add_argument("--new-ca", action="store_true", help="also create a new CA (must be re-imported on the Brother)")
+    sp = add("uninstall", cmd_uninstall, "remove everything")
+    sp.add_argument("--purge-data", action="store_true", help="also delete /srv/scanftp (rejected uploads)")
+    sp.add_argument("--purge-package", action="store_true", help="also unmask and purge the vsftpd package")
+    a = p.parse_args(argv)
+    DRY = a.dry_run
+    try:
+        if a.cmd in DRIFT_REFUSE | {"stop", "uninstall"}:
+            guard_code_version(a.cmd, getattr(a, "update_code", False))
+        return a.fn(a)
+    except ConfigError as e:
+        die(str(e))
+    except subprocess.CalledProcessError as e:
+        die(f"command failed ({e.returncode}): {' '.join(map(str, e.cmd))}\n{e.stderr or ''}")
+
+
+if __name__ == "__main__":
+    sys.exit(main())

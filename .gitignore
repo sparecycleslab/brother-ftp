@@ -1,0 +1,41 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Spare Cycles Lab <sparecycleslab@gmail.com>
+# Author: Spare Cycles Lab <sparecycleslab@gmail.com>
+# Personal data and secrets must never be committed. The only tracked configuration
+# is config.example.toml, which holds placeholders.
+
+# Local configuration (scanner MAC and IP, server IP, login name) and its backups
+*.toml
+!/config.example.toml
+*.bak
+*.orig
+*~
+.*.swp
+
+# Keys, certificates and other secrets
+*.pem
+*.key
+*.crt
+*.csr
+*.der
+*.p12
+*.pfx
+*.srl
+tls/
+ca/
+secret*
+*secret*
+*password*
+*.passwd
+notes.txt
+
+# Output of `brother-ftp render --out DIR`, if DIR is inside the checkout
+start-plan.sh
+/render/
+/out/
+/etc/
+/run/
+
+# Python bytecode
+__pycache__/
+*.pyc

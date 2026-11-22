@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Spare Cycles Lab <sparecycleslab@gmail.com>
+# Author: Spare Cycles Lab <sparecycleslab@gmail.com>
+# /etc/pam.d/brother-scan-ftp -- PAM stack used only by the scan FTP endpoint.
+#
+# Deliberately NOT Ubuntu's /etc/pam.d/vsftpd: that one includes
+# common-session and pam_shells, which the nologin upload account must fail.
+#
+# 1. Only accounts listed in /etc/brother-scan-ftp/user_list may even try.
+auth     required  pam_listfile.so item=user sense=allow file=/etc/brother-scan-ftp/user_list onerr=fail
+# 2. Normal password check against /etc/shadow, without "nullok".
+auth     required  pam_unix.so
+account  required  pam_listfile.so item=user sense=allow file=/etc/brother-scan-ftp/user_list onerr=fail
+account  required  pam_unix.so
+# vsftpd runs with session_support=NO, so no session/password stacks are needed.
+session  required  pam_deny.so
+password required  pam_deny.so
