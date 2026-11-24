@@ -36,6 +36,9 @@ start-plan.sh
 /etc/
 /run/
 
+# Local documentation kept in the checkout (not part of the release)
+/doc/
+
 # Python bytecode
 __pycache__/
 *.pyc
