@@ -21,10 +21,11 @@ Commands (run `brother-ftp COMMAND --help` for the options of one command):
   start            check the IPs, mount the RAM inbox, start vsftpd and the mover  [root]
   stop             stop both, drain or park the inbox, unmount it                  [root]
   apply            re-render after editing config.toml (restarts if running)       [root]
-  update-ip        re-detect the IPs; --check only reports, otherwise applies      [root]
+  update-ip        re-detect the IPs and apply a verified change                   [root]
+  update-ip --check  report an IP change only (exit code 10)                       [unprivileged]
   rotate-password  set a new random FTP password                                   [root]
   rotate-cert      re-issue the server certificate (and the CA if needed)          [root]
-  uninstall        remove everything (delivered scans are kept)                    [root]
+  uninstall        remove what install created (delivered scans are kept)          [root]
 """
 
 # Release metadata. __version__ is the release number of the whole project: `--version`
@@ -80,7 +81,7 @@ FTP_UNIT = "brother-scan-ftp.service"                   # transient vsftpd unit
 MOVER_UNIT = "brother-scan-mover"                       # transient .service (+ .path in "path" mode)
 PARK_UNIT = "brother-scan-park.service"                 # transient, only during `stop` (mover, PARK=1)
 NOPRIV_USER = "scanftp-nopriv"                          # vsftpd's unprivileged helper account
-UFW_COMMENT = "brother-scan-ftp"                        # comment that marks our ufw rule
+UFW_COMMENT = "brother-scan-ftp"                        # comment that marks the brother-ftp ufw rule
 SSHD_SNIPPET = "/etc/ssh/sshd_config.d/90-brother-scan-ftp.conf"  # DenyUsers for both accounts
 POLICY_RC = "/usr/sbin/policy-rc.d"                     # temporary, only while apt runs
 # FTP verbs allowed after login (vsftpd cmds_allowed): enough for STOR, nothing that reads.
@@ -436,7 +437,7 @@ def set_toml_value(text, section, key, value):
             raise ConfigError(f"section [{section}] not found")
         lines.insert(sec_line + 1, f'{key} = "{value}"\n')
     new = "".join(lines)
-    if tomllib.loads(new)[section][key] != value:  # paranoia: verify the edit parsed as intended
+    if tomllib.loads(new)[section][key] != value:  # safety check: verify the edit parsed as intended
         raise ConfigError(f"failed to set {section}.{key}")
     return new
 
@@ -709,7 +710,8 @@ def tcp_probe(ip, ports, timeout=2.0):
 
 
 def verify_scanner_ip(cfg, ip, iface):
-    """True only if ip answers a TCP handshake AND the neighbour entry for it is the configured MAC."""
+    """(ok, reason): ok is True only if ip answers a TCP handshake AND the neighbour entry for it
+    is the configured MAC; reason is a short explanation for the log."""
     port = tcp_probe(ip, cfg.scanner["probe_ports"])
     if port is None:
         return False, "no TCP answer on " + ",".join(map(str, cfg.scanner["probe_ports"]))
@@ -945,7 +947,7 @@ def usermod_args(user):
     try:
         pw = pwd.getpwnam(user)
     except KeyError:
-        return []                # just created by useradd (dry-run): already nologin, no groups
+        return []                # not created yet (dry-run): useradd will make it nologin with no groups
     args = []
     if pw.pw_shell != "/usr/sbin/nologin":
         args += ["--shell", "/usr/sbin/nologin"]
@@ -1024,8 +1026,8 @@ def pwd_exists(name):
 
 
 def installed_version():
-    """__version__ of the installed copy in LIBDIR; "unknown" if it has none (installed before
-    1.0.0), None if nothing is installed."""
+    """__version__ of the installed copy in LIBDIR; "unknown" for a copy without a version
+    line, None if nothing is installed."""
     try:
         with open(os.path.join(LIBDIR, "brother-ftp"), encoding="utf-8") as fh:
             m = re.search(r'^__version__ = "([^"]+)"', fh.read(), re.M)
@@ -1107,8 +1109,8 @@ def ufw_active():
 
 
 def ufw_ours():
-    """Our rules (comment UFW_COMMENT) as argv specs, from `ufw show added`, which lists the
-    stored rules whether ufw is active or not (`ufw status` shows none while inactive)."""
+    """The brother-ftp rules (comment UFW_COMMENT) as argv specs, from `ufw show added`, which
+    lists the stored rules whether ufw is active or not (`ufw status` shows none while inactive)."""
     r = run(["ufw", "show", "added"], check=False, capture=True, mutate=False)
     specs = []
     for line in (r.stdout or "").splitlines():
@@ -1156,7 +1158,7 @@ def ufw_sync(cfg):
     if not active:
         # a stale rule would silently become live when ufw is enabled later
         warn("ufw is not active; relying on listen_address + systemd IPAddressAllow only"
-             + (" (removed our stored rule(s))" if removed else ""))
+             + (" (removed the stored brother-ftp rule(s))" if removed else ""))
         return removed > 0
     info(f"ufw: allow {cfg.scanner['ip']} -> {cfg.server['ip']} tcp/{ports}")
     run(allow)
@@ -1692,7 +1694,9 @@ def cmd_rotate_cert(a):
 
 
 def cmd_uninstall(a):
-    """Reverses everything listed in PATHS.md (same order as its removal section)."""
+    """`uninstall`: remove what install created, in the order of the removal section of PATHS.md.
+    Delivered scans are kept; /srv/scanftp and the vsftpd package are removed only with
+    --purge-data and --purge-package."""
     need_root()
     cfg = None
     try:
@@ -1813,7 +1817,7 @@ def main(argv=None):
     sp = add("rotate-cert", cmd_rotate_cert, "re-issue the server certificate "
              "(with keep_ca_key = false this always means a new CA to import)")
     sp.add_argument("--new-ca", action="store_true", help="also create a new CA (must be re-imported on the Brother)")
-    sp = add("uninstall", cmd_uninstall, "remove everything")
+    sp = add("uninstall", cmd_uninstall, "remove what install created (delivered scans are kept)")
     sp.add_argument("--purge-data", action="store_true", help="also delete /srv/scanftp (rejected uploads)")
     sp.add_argument("--purge-package", action="store_true", help="also unmask and purge the vsftpd package")
     a = p.parse_args(argv)

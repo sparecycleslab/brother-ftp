@@ -3,7 +3,7 @@
 This is the complete list of what `sudo brother-ftp install` (and later `apply`,
 `update-ip`, `rotate-*`) creates or modifies, plus what `sudo brother-ftp start`
 creates **transiently**. `sudo brother-ftp uninstall` removes the same list (see
-[the last section](#what-uninstall-does)). Values shown are for the defaults of
+[the last section](#4-what-uninstall-does)). Values shown are for the defaults of
 `config.example.toml` (FTP user `scanftp`, destination `~/Downloads`). `<owner>` is
 your `[delivery] owner`, `<scanner ip>` / `<server ip>` are the two `ip` values.
 
@@ -15,6 +15,7 @@ Nothing here is a systemd unit file, and nothing is enabled at boot.
 |---|---|---|
 | `config.toml` | you, 0600 once `detect` has written it | Your configuration with personal data (MAC, IPs, login name). Git-ignored. `detect` updates it. |
 | `config.toml.bak` | you, 0600 | The previous content, kept by `detect` each time it changes `config.toml`. Git-ignored; delete it when no longer needed. |
+| `DIR/start-plan.sh`, `DIR/etc/…` | you, 0644 | Output of `./brother-ftp render --out DIR` for review; it contains the IPs, the login name and the destination path. Git-ignored when DIR lies inside the checkout; delete it when no longer needed. |
 
 ## 1. Persistent: created by `install`
 
@@ -104,7 +105,6 @@ vsftpd and the mover log to the systemd journal (`journalctl -u brother-scan-ftp
 | Item | Details | Purpose |
 |---|---|---|
 | `/run/brother-scan-ftp/` | root:root 0755 (tmpfs `/run`) | Runtime dir. |
-| `/run/brother-scan-ftp.lock` | root:root 0600 (tmpfs `/run`) | `flock` lock so only one root `brother-ftp` command runs at a time; created by the first root command, removed by `uninstall`, gone at reboot. |
 | `/run/brother-scan-ftp/empty/` | root:root 0555 | vsftpd `secure_chroot_dir` (empty jail for its helpers). |
 | tmpfs on `/srv/scanftp/root/inbox` | source name `brother-scan-inbox`; `size=512M,nr_inodes=1024,mode=2770,uid=scanftp,gid=scanftp,nosuid,nodev,noexec,noatime` | The only place the FTP user can write. RAM only. |
 | transient unit **`brother-scan-ftp.service`** | `systemd-run --collect`; definition in `/run/systemd/transient/brother-scan-ftp.service` | vsftpd with the full sandbox (`templates/brother-scan-ftp.props.in`). |
@@ -112,6 +112,10 @@ vsftpd and the mover log to the systemd journal (`journalctl -u brother-scan-ftp
 | transient unit **`brother-scan-park.service`** | `systemd-run --wait --collect`, exists only for seconds during `stop` | The same sandboxed mover with `PARK=1`: moves unfinished uploads from the inbox into `/srv/scanftp/rejected`, within the caps. |
 | systemd drop-ins for those units | `/run/systemd/transient/*.d/` only if you use `systemctl set-property --runtime` | — |
 | (re-sync) | `start` also re-renders the persistent files, certificate and ufw rule above if they differ from `config.toml`; with `--update-ip` it rewrites the two `ip` lines in `config.toml` | Keeps the install consistent. |
+
+Not removed by `stop`: the lock file `/run/brother-scan-ftp.lock` (root:root 0600, tmpfs `/run`).
+It keeps two root `brother-ftp` commands from running at the same time, is created by the first
+root command (not only `start`), and is removed by `uninstall` or at reboot.
 
 ## 3. Removing everything by hand
 
@@ -165,10 +169,10 @@ systemctl list-units --all 'brother-scan*'; systemctl list-unit-files 'brother*'
 getent passwd scanftp scanftp-nopriv ftp; getent group scanftp scanftp-nopriv ftp
 ls -d /etc/brother-scan-ftp /usr/local/lib/brother-scan-ftp /usr/local/sbin/brother-ftp \
       /etc/pam.d/brother-scan-ftp /etc/ssh/sshd_config.d/90-brother-scan-ftp.conf /srv/scanftp /run/brother-scan-ftp 2>&1
-sudo ufw status | grep brother-scan-ftp; dpkg -l vsftpd
+sudo ufw show added | grep brother-scan-ftp; dpkg -l vsftpd
 ```
 
-## What `uninstall` does
+## 4. What `uninstall` does
 
 `sudo brother-ftp uninstall` runs, in order: `stop` (transient units, inbox
 unmount with unfinished uploads parked in `/srv/scanftp/rejected`, `/run/brother-scan-ftp`)
@@ -178,4 +182,5 @@ unmount with unfinished uploads parked in `/srv/scanftp/rejected`, `/run/brother
 → removes `/etc/brother-scan-ftp` and `/usr/local/lib/brother-scan-ftp`.
 `--purge-data` also removes `/srv/scanftp`; `--purge-package` unmasks and purges vsftpd
 (with the same temporary `policy-rc.d`). Without `--purge-package` the package stays
-installed with the stock service masked.
+installed with the stock service masked. The last step deletes the lock file
+`/run/brother-scan-ftp.lock`.

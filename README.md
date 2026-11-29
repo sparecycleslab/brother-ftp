@@ -89,8 +89,10 @@ All site-specific values (scanner MAC and IP, server IP and interface, host name
 and, after `install`, in `/etc/brother-scan-ftp/config.toml`. The FTP password is stored only
 as a hash in `/etc/shadow`, and keys and certificates only in `/etc/brother-scan-ftp/tls`. The
 code, the templates, the tests and the documentation contain no such values, and `.gitignore`
-excludes every local configuration (`*.toml` except `config.example.toml`), backups, keys,
-certificates and `render` output, so none of them can be committed by accident.
+excludes every local configuration (`*.toml` except `config.example.toml`), backups, keys and
+certificates. It also excludes the files that `render` writes (`start-plan.sh` and the `etc/` and
+`run/` trees) when the output directory lies inside the checkout. Files you add under other
+names are not covered, so check `git status` before you commit.
 
 ### 2. Install (as root, once)
 
@@ -206,6 +208,14 @@ refuses at once. When run from a checkout whose code differs from the installed 
 
 All settings are in one TOML file. Every key is described in
 [`config.example.toml`](config.example.toml); copy it to `config.toml` and edit the copy.
+
+The system directories are fixed and cannot be changed in the TOML file:
+`/etc/brother-scan-ftp` (installed configuration and TLS material),
+`/usr/local/lib/brother-scan-ftp` with the link `/usr/local/sbin/brother-ftp`, `/srv/scanftp`
+(chroot, RAM inbox mount point and rejected folder), `/run/brother-scan-ftp` with the lock file
+`/run/brother-scan-ftp.lock`, and the PAM file `/etc/pam.d/brother-scan-ftp`. The only
+configurable directory is the delivery folder, `[delivery] dest`. [PATHS.md](PATHS.md) lists
+every path brother-ftp creates.
 
 | Section | Keys |
 |---|---|
@@ -485,7 +495,8 @@ a dedicated unprivileged helper user.
      rejects (hidden entries included) are removed first; a reject that does not fit is deleted
      and only logged. The same applies to uploads parked by `stop`.
    * Accepted trade-off: a scan that has not been moved yet (about 15 s) is lost on a power failure.
-10. **Mover:** started by a transient `.path` unit (inotify). It runs as **you**, without
+10. **Mover:** started by a transient `.path` unit (inotify), or, with `mover_trigger = "poll"`,
+    run as one long-running loop that checks the inbox every 5 s. It runs as **you**, without
     network access and without capabilities; `systemd-analyze security` rates it 0.7 "SAFE".
     * It receives access to the inbox group only inside its unit (`SupplementaryGroups=`), and
       it sees only the inbox, the rejected folder and the destination.
@@ -579,6 +590,7 @@ tests/test_brother_ftp.py              unit tests of the tool (unittest)
 tests/test_mover.sh                    tests of the mover with sample files
 PATHS.md                               every system change, with manual removal commands
 LICENSE                                MIT License
+.gitignorekeeps local configuration, secrets and render output out of git
 ```
 
 ## Testing

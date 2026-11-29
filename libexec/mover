@@ -208,8 +208,8 @@ check_meta() {
     [ "$age" -ge "$QUIET_SECS" ] || return 1
     if [ "$size" -gt "$MAX_BYTES" ]; then why="too large ($size bytes)"; return 2; fi
     # Quiet for $QUIET_SECS and still 0 bytes: a failed or bogus upload (a real
-    # upload's data starts flowing right after STOR). Do not hold it, and keep
-    # the mover running, for max_wait_secs.
+    # upload's data starts flowing right after STOR). Reject it now instead of
+    # holding it (and keeping the mover running) for max_wait_secs.
     if [ "$size" -eq 0 ]; then why="empty file"; return 2; fi
     return 0
 }

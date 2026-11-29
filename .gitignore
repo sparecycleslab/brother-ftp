@@ -27,14 +27,19 @@ secret*
 *secret*
 *password*
 *.passwd
-notes.txt
+notes*
+*.md.local
+.env
 
-# Output of `brother-ftp render --out DIR`, if DIR is inside the checkout
+# Git bundles (for example a backup of an earlier history)
+*.bundle
+
+# Output of `brother-ftp render --out DIR`, wherever DIR is inside the checkout
 start-plan.sh
 /render/
 /out/
-/etc/
-/run/
+etc/
+run/
 
 # Local documentation kept in the checkout (not part of the release)
 /doc/
