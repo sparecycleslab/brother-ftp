@@ -1,5 +1,12 @@
 # brother-ftp: Brother "Scan to FTP" into a local folder
 
+A companion Grok Bot, **Brother Scan to FTP** by Spare Cycles Lab, is available at
+[x.ai/bot/r6NAzn1vU_o3EOeT1sBA2](https://x.ai/bot/r6NAzn1vU_o3EOeT1sBA2). It guides you through
+the whole setup from scratch on your own Linux computer: cloning this repository, finding the
+scanner, installing the endpoint, filling in the Scan to FTP profile and testing a scan. The bot
+never stores the scanner admin password or the FTP password; you type those only on the scanner
+page or see them in your own terminal.
+
 brother-ftp lets a Brother scanner or multifunction printer send scans with its built-in
 **Scan to FTP** profile to an **Ubuntu** workstation. Finished scans appear in `~/Downloads`
 (configurable). The receiving FTPS endpoint is built to be hard to misuse: it accepts uploads
