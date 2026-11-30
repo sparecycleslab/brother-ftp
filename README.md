@@ -1,12 +1,5 @@
 # brother-ftp: Brother "Scan to FTP" into a local folder
 
-A companion Grok Bot, **Brother Scan to FTP** by Spare Cycles Lab, is available at
-[x.ai/bot/r6NAzn1vU_o3EOeT1sBA2](https://x.ai/bot/r6NAzn1vU_o3EOeT1sBA2). It guides you through
-the whole setup from scratch on your own Linux computer: cloning this repository, finding the
-scanner, installing the endpoint, filling in the Scan to FTP profile and testing a scan. The bot
-never stores the scanner admin password or the FTP password; you type those only on the scanner
-page or see them in your own terminal.
-
 brother-ftp lets a Brother scanner or multifunction printer send scans with its built-in
 **Scan to FTP** profile to an **Ubuntu** workstation. Finished scans appear in `~/Downloads`
 (configurable). The receiving FTPS endpoint is built to be hard to misuse: it accepts uploads
@@ -18,6 +11,13 @@ installed paths are the public interface. Tested with a **Brother MFC-L3720CDW**
 (vsftpd 3.0.5, systemd 255, Python 3.12). Other Brother models that offer Scan to FTP with SSL/TLS,
 and other systemd-based Debian or Ubuntu releases, are expected to work but have not been tested.
 
+A companion Grok Bot, **Brother Scan to FTP** by Spare Cycles Lab, is available at
+[x.ai/bot/r6NAzn1vU_o3EOeT1sBA2](https://x.ai/bot/r6NAzn1vU_o3EOeT1sBA2). It guides the complete
+setup from scratch on a Linux workstation: cloning this repository, identifying the scanner,
+installing the endpoint, configuring the Scan to FTP profile and testing a scan. The bot never
+stores the scanner administrator password or the FTP password; these are entered only on the
+scanner web page or shown once in the local terminal.
+
 ## Features
 
 * **One new package:** `vsftpd`, from Ubuntu main. The tool `brother-ftp` uses only the Python 3
@@ -25,7 +25,7 @@ and other systemd-based Debian or Ubuntu releases, are expected to work but have
 * **One configuration file:** all settings live in one TOML file,
   `/etc/brother-scan-ftp/config.toml`. Every generated file (vsftpd configuration, PAM file,
   ufw rule, TLS certificate and the sandbox properties of the systemd units) is rendered from it.
-* **Nothing runs unless you start it.** No unit file is installed and nothing starts at boot.
+* **Nothing runs unless it is started.** No unit file is installed and nothing starts at boot.
   `sudo brother-ftp start` mounts the RAM inbox and launches vsftpd and the mover as
   **transient**, sandboxed systemd units (`systemd-run`). `sudo brother-ftp stop`, or a reboot,
   removes all of it.
@@ -35,7 +35,7 @@ and other systemd-based Debian or Ubuntu releases, are expected to work but have
   `listen_address`, mandatory TLS with a private CA that the Brother verifies, and one
   allow-listed account. See [Security](#security).
 * **Checked delivery:** the mover accepts only complete PDF, JPEG, TIFF and XPS files and
-  delivers them as new files owned by you; everything else is kept aside and logged.
+  delivers them as new files owned by the owner; everything else is kept aside and logged.
 * **IP changes are handled** without DHCP reservations: a new address is accepted only if it is
   verified by the scanner's MAC address (see [IP changes](#ip-changes)).
 * **Every system change is documented** in [PATHS.md](PATHS.md), with owner, mode, purpose and
@@ -50,7 +50,7 @@ Brother (MAC verified) ──FTPS :21 + :50000-50009──▶ vsftpd on <server 
                                       inbox/ (tmpfs 512 MiB, noexec)
                                                      │ transient brother-scan-mover.path (inotify)
                                                      ▼
-                     mover (runs as you, no network, sandboxed) ──▶ ~/Downloads
+                     mover (runs as the owner, no network, sandboxed) ──▶ ~/Downloads
 
 sudo brother-ftp start: IP check ─▶ mount tmpfs inbox ─▶ systemd-run mover ─▶ systemd-run vsftpd
 sudo brother-ftp stop : stop vsftpd ─▶ let the mover drain ─▶ stop mover ─▶ park leftovers ─▶ umount
@@ -68,40 +68,41 @@ sudo brother-ftp stop : stop vsftpd ─▶ let the mover drain ─▶ stop mover
 
 ## Quick start
 
-### 1. Configure (as your normal user)
+### 1. Configure (as a normal user)
 
 ```bash
-cd brother-ftp                              # your copy of this repository
+cd brother-ftp                              # the local checkout of this repository
 cp config.example.toml config.toml          # config.toml is ignored by git
 $EDITOR config.toml                         # set [scanner] mac
-./brother-ftp detect                        # writes the verified IPs and your login name into config.toml
+./brother-ftp detect                        # writes the verified IPs and the login name into config.toml
 ./brother-ftp check                         # validate; reports example values still left
 ./brother-ftp render --out /tmp/bf-preview  # optional: review every generated file
 ```
 
 * `mac`: the scanner's MAC address. It is shown in the Brother's web interface and on its
   Network Configuration Report; alternatively run `ip neigh` after pinging the scanner. A
-  scanner IP is accepted only if it has this MAC address. You enter it yourself: it is the
-  identity that every detected IP is checked against, so it is never learned automatically.
+  scanner IP is accepted only if it has this MAC address. It must be entered manually: it is
+  the identity that every detected IP is checked against, so it is never learned automatically.
 * `detect` finds the scanner (verified by MAC) and this PC's LAN IP and writes them into
   `config.toml` as `[scanner] ip` and `[server] ip`. While `[delivery] owner` is still the
-  placeholder, it also sets it to your login name. It prints the changed lines, keeps the
-  previous file as `config.toml.bak`, and writes the file with mode 0600. Only verified values
-  are written; run it again if the scanner was asleep. `--no-write` only prints the values.
-* `owner`: your login name. Scans are delivered as this user into `dest`.
-* `interface`: leave it at `"auto"` unless `detect` asks you to choose.
+  placeholder, it also sets it to the login name of the user who runs it. It prints the
+  changed lines, keeps the previous file as `config.toml.bak`, and writes the file with
+  mode 0600. Only verified values are written; run it again if the scanner was asleep.
+  `--no-write` only prints the values.
+* `owner`: the login name of the workstation user. Scans are delivered as this user into `dest`.
+* `interface`: leave it at `"auto"` unless `detect` asks for a choice.
 
 ### Where personal data is kept
 
 All site-specific values (scanner MAC and IP, server IP and interface, host names in
-`cert_names`, your login name and the destination folder) exist only in your `config.toml`
+`cert_names`, the login name and the destination folder) exist only in the local `config.toml`
 and, after `install`, in `/etc/brother-scan-ftp/config.toml`. The FTP password is stored only
 as a hash in `/etc/shadow`, and keys and certificates only in `/etc/brother-scan-ftp/tls`. The
 code, the templates, the tests and the documentation contain no such values, and `.gitignore`
 excludes every local configuration (`*.toml` except `config.example.toml`), backups, keys and
 certificates. It also excludes the files that `render` writes (`start-plan.sh` and the `etc/` and
-`run/` trees) when the output directory lies inside the checkout. Files you add under other
-names are not covered, so check `git status` before you commit.
+`run/` trees) when the output directory lies inside the checkout. Files added under other
+names are not covered, so `git status` should be checked before a commit.
 
 ### 2. Install (as root, once)
 
@@ -110,11 +111,11 @@ sudo ./brother-ftp install --dry-run        # show every change without making i
 sudo ./brother-ftp install                  # install; prints the FTP password once; starts nothing
 ```
 
-Write down the password. `install` copies your `config.toml` to
+Write down the password. `install` copies the local `config.toml` to
 `/etc/brother-scan-ftp/config.toml`, which is the **source of truth** from then on. It also
 copies the code to the root-owned directory `/usr/local/lib/brother-scan-ftp` and links it as
 `/usr/local/sbin/brother-ftp`. From now on run **`sudo brother-ftp …`** (the installed copy), not
-`sudo ./brother-ftp …`: root should not run code from a directory that your user can modify.
+`sudo ./brother-ftp …`: root should not run code from a directory that the workstation user can modify.
 To install a changed or updated checkout, see [Updating](#updating).
 
 ### 3. Set up the Brother (once)
@@ -133,7 +134,7 @@ The details are in [Brother settings](#brother-settings). In short:
 
 ```bash
 sudo brother-ftp start        # after every reboot
-# scan on the Brother: Scan > FTP > your profile
+# scan on the Brother: Scan > FTP > the configured profile
 sudo brother-ftp stop         # optional; waits for the last scan, then removes all runtime state
 ```
 
@@ -144,8 +145,8 @@ mover refuses are kept in `/srv/scanftp/rejected` and logged.
 
 brother-ftp deliberately installs **no persistent service**. The FTP endpoint exists only
 between `sudo brother-ftp start` and `sudo brother-ftp stop` (or the next reboot), so there is
-nothing to attack while you are not scanning. After every reboot, run `sudo brother-ftp start`
-again before you scan. While it is stopped, the Brother reports a connection error and nothing
+nothing to attack while the endpoint is stopped. After every reboot, run `sudo brother-ftp start`
+again before scanning. While it is stopped, the Brother reports a connection error and nothing
 is stored on the PC.
 
 ```bash
@@ -167,7 +168,7 @@ sudo brother-ftp stop
 * **Server IP not found or ambiguous:** it refuses; no option overrides this.
 
 There is no background IP check. If an IP changes while the endpoint runs, vsftpd keeps
-allowing only the old scanner IP (it fails closed) until you stop and start it again.
+allowing only the old scanner IP (it fails closed) until it is stopped and started again.
 
 ## Command reference
 
@@ -200,7 +201,7 @@ commands read
 | `install [--replace-config] [--rotate-password]` | Installs the package, accounts, code and generated files from `./config.toml`. An existing `/etc` config is kept unless `--replace-config` is given, and the existing password is kept unless `--rotate-password` is given. Refuses the example values of `config.example.toml`. Starts nothing and enables nothing. | yes |
 | `start [--update-ip] [--skip-scanner-check]` | IP check, re-sync of the generated files, certificate and ufw rule, then mounts the RAM inbox, launches the transient mover and vsftpd and verifies the listener. See [Starting and stopping](#starting-and-stopping). | yes |
 | `stop [--no-drain]` | Stops vsftpd, waits up to `quiet_secs` + 30 s for the mover, stops the mover, moves unfinished uploads to `/srv/scanftp/rejected` (through a one-time sandboxed mover run as the owner, `brother-scan-park.service`), unmounts the inbox and deletes `/run/brother-scan-ftp`. | yes |
-| `apply [--update-code]` | Re-renders the generated files after you edit `/etc/brother-scan-ftp/config.toml` and restarts the endpoint if it is running. `--update-code` also installs the code of this checkout. | yes |
+| `apply [--update-code]` | Re-renders the generated files after `/etc/brother-scan-ftp/config.toml` is edited and restarts the endpoint if it is running. `--update-code` also installs the code of this checkout. | yes |
 | `update-ip` | Re-detects the IPs and applies a verified change (restarts the endpoint if it is running). | yes |
 | `rotate-password` | Sets and prints a new random FTP password. | yes |
 | `rotate-cert [--new-ca]` | Re-issues the server certificate; `--new-ca` also creates a new CA. With `keep_ca_key = false` (the default) no CA key is kept, so this **always** creates a new CA, which must be imported on the Brother again (the command warns). | yes |
@@ -237,10 +238,10 @@ every path brother-ftp creates.
 
 Rules:
 
-* The `config.toml` in your checkout is used only for the **first** install. From then on,
+* The `config.toml` in the checkout is used only for the **first** install. From then on,
   **`/etc/brother-scan-ftp/config.toml` is the source of truth**: edit it and run
   `sudo brother-ftp apply`.
-* `./brother-ftp detect` writes verified IPs into your `config.toml`. `ip = "auto"` is also
+* `./brother-ftp detect` writes verified IPs into the checkout's `config.toml`. `ip = "auto"` is also
   allowed for the first install; `install` then writes the detected value into the installed copy.
 * `update-ip` changes only the two `ip = "…"` lines. Comments are preserved, and the result is
   parsed and validated before it is written.
@@ -277,7 +278,7 @@ allow list is never widened: it always holds one IP, verified by MAC.
 
 ### TLS certificate and IP changes
 
-The Brother verifies the server certificate against the CA you imported. The certificate's
+The Brother verifies the server certificate against the imported CA. The certificate's
 Subject Alternative Name holds the server IP and `cert_names`, so a change of the **server**
 IP requires a new server certificate. A change of the **scanner** IP never affects TLS.
 
@@ -301,7 +302,7 @@ prints an "ACTION NEEDED" line with the new address; enter it as the profile's H
 
 Alternatively, enter a host name from `cert_names` (for example `myhost` or `myhost.local`) as
 Host Address. This is safe even if name resolution is spoofed, because a wrong host cannot
-present a certificate from your CA, so the Brother does not send the password. It works only if
+present a certificate from that CA, so the Brother does not send the password. It works only if
 the Brother can resolve the name: Brother devices use the DNS server they receive by DHCP, and
 whether the firmware resolves `.local` (mDNS) names is not documented for the MFC-L3720CDW. Set
 the host name in the profile and scan once; if it fails, use the IP address.
@@ -318,8 +319,8 @@ other models and firmware versions may word them slightly differently.
 2. **Network > Security > CA Certificate > Import CA Certificate:**
    * Upload `/etc/brother-scan-ftp/tls/brother-import-ca.crt` (PEM), or `brother-import-ca.der`
      if the PEM file is refused.
-   * `/etc/brother-scan-ftp/tls` has mode 0711: you can read these two public files, but you
-     cannot list the directory (it also holds the server's private key), so a file manager
+   * `/etc/brother-scan-ftp/tls` has mode 0711: the two public files are readable, but the
+     directory cannot be listed (it also holds the server's private key), so a file manager
      cannot browse it. Copy the file out by its exact path first, for example
      `cp /etc/brother-scan-ftp/tls/brother-import-ca.crt ~/`.
    * Compare the SHA-256 fingerprint with the one printed by `install` (`brother-ftp status`
@@ -393,7 +394,7 @@ sudo brother-ftp stop        # also removes the temporary allow entry
 
 ## Updating
 
-To install a newer version, or your own changes, from a checkout:
+To install a newer version, or local changes, from a checkout:
 
 ```bash
 cd brother-ftp && git pull                  # or edit the code
@@ -404,7 +405,7 @@ brother-ftp status                          # the "version" line shows the insta
 
 `apply --update-code` is the one command that should be run from the checkout. It copies the
 code to `/usr/local/lib/brother-scan-ftp`, re-renders the generated files with the installed
-config and restarts the endpoint if it is running. Your `/etc/brother-scan-ftp/config.toml`,
+config and restarts the endpoint if it is running. The installed `/etc/brother-scan-ftp/config.toml`,
 the FTP password and the certificates are kept.
 
 ## Uninstall
@@ -426,7 +427,7 @@ the Brother. PATHS.md also lists the equivalent manual commands.
 
 ### Threat model
 
-**Assets:** the workstation (in particular your home directory and root), the scans and the
+**Assets:** the workstation (in particular the owner's home directory and root), the scans and the
 FTP password.
 
 **Adversaries considered:**
@@ -505,7 +506,7 @@ a dedicated unprivileged helper user.
      and only logged. The same applies to uploads parked by `stop`.
    * Accepted trade-off: a scan that has not been moved yet (about 15 s) is lost on a power failure.
 10. **Mover:** started by a transient `.path` unit (inotify), or, with `mover_trigger = "poll"`,
-    run as one long-running loop that checks the inbox every 5 s. It runs as **you**, without
+    run as one long-running loop that checks the inbox every 5 s. It runs as the **owner**, without
     network access and without capabilities; `systemd-analyze security` rates it 0.7 "SAFE".
     * It receives access to the inbox group only inside its unit (`SupplementaryGroups=`), and
       it sees only the inbox, the rejected folder and the destination.
@@ -526,7 +527,7 @@ a dedicated unprivileged helper user.
       destination is full), the scan stays in the inbox and is retried. The private copy is a
       hidden `.incoming.XXXXXXXX` file in `dest`; it is removed on every failure, when the mover
       is stopped, and, after a hard kill, at the mover's next start.
-    * Each accepted scan becomes a **new file owned by you, mode 0600**. Everything else goes to
+    * Each accepted scan becomes a **new file owned by the owner, mode 0600**. Everything else goes to
       `/srv/scanftp/rejected`.
 11. **Logging** goes to the journal: `journalctl -u brother-scan-ftp -u brother-scan-mover`.
 12. **Not running by default:** no unit file, no start at boot, no timer. The attack surface
@@ -653,5 +654,5 @@ license text is in [LICENSE](LICENSE).
 
 This project is not affiliated with, endorsed by, or sponsored by Brother Industries, Ltd.
 Brother and the product names mentioned are trademarks of their respective owners. The
-software is provided "as is", without warranty of any kind (see [LICENSE](LICENSE)). You are
-responsible for the security of the systems on which you install it.
+software is provided "as is", without warranty of any kind (see [LICENSE](LICENSE)). Users are
+responsible for the security of the systems on which they install it.
