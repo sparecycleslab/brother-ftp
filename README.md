@@ -5,9 +5,11 @@ brother-ftp lets a Brother scanner or multifunction printer send scans with its 
 (configurable). The receiving FTPS endpoint is built to be hard to misuse: it accepts uploads
 from one device only, only over TLS, and only into a small, sandboxed RAM folder.
 
-Version 1.0.0. Tested with a **Brother MFC-L3720CDW** on **Ubuntu 24.04** (vsftpd 3.0.5,
-systemd 255, Python 3.12). Other Brother models that offer Scan to FTP with SSL/TLS, and other
-systemd-based Debian or Ubuntu releases, are expected to work but have not been tested.
+Version 1.0.0. This is brother-ftp 1.0.0, the first public release. Version numbers follow
+[Semantic Versioning](https://semver.org/): the command line, the configuration keys and the
+installed paths are the public interface. Tested with a **Brother MFC-L3720CDW** on **Ubuntu 24.04**
+(vsftpd 3.0.5, systemd 255, Python 3.12). Other Brother models that offer Scan to FTP with SSL/TLS,
+and other systemd-based Debian or Ubuntu releases, are expected to work but have not been tested.
 
 ## Features
 
@@ -559,40 +561,6 @@ transient-property parser of systemd 255 (`src/shared/bus-unit-util.c`).
   embedded clients. Try `true` once scanning works.
 * **The content of PDF files is not sanitised.**
 
-## Scanner capabilities (MFC-L3720CDW)
-
-According to the Brother Online User's Guide for HL-L3300CDW / DCP-L3560CDW / **MFC-L3720CDW** /
-MFC-L3760CDW / MFC-L3765CDW / MFC-L3780CDW:
-
-| Feature | MFC-L3720CDW | Source |
-|---|---|---|
-| Scan to FTP:<br>• host name or IP (≤ 64 characters)<br>• **port** (default 21)<br>• user name and password (≤ 32)<br>• Store Directory (≤ 60, no leading `/`)<br>• file name prefix and 6-digit counter | yes | [Set up a Scan to FTP Profile][bfpt] |
-| **SSL/TLS** on the FTP profile, with a selectable **CA Certificate** | yes | [bfpt] |
-| **Passive Mode** on/off (default on) | yes | [bfpt] |
-| Import your own CA certificate (Network > Security > CA Certificate) | yes | [Import a CA Certificate][bca] |
-| Scan to **SFTP** | **no**, MFC-L3780CDW only | [Scan to SSH Server (SFTP)][bsftp] |
-
-[bfpt]: https://support.brother.com/g/s/id/htmldoc/mfc/cv_dcpl3520cdw/use/html/GUID-7EA67390-7BD6-4943-AF55-5E9E5343353B_1.html
-[bsftp]: https://support.brother.com/g/s/id/htmldoc/mfc/cv_dcpl3520cdw/use/html/GUID-6E10D885-63ED-4C66-A39E-531EF7170C1A_1.html
-[bca]: https://support.brother.com/g/s/id/htmldoc/mfc/cv_dcpl3520cdw/use/html/GUID-FBAC6FC1-A9DE-4B9E-ABAB-0374F94AFDB8_1.html
-
-## Repository layout
-
-```
-brother-ftp                            the tool (Python 3 standard library)
-libexec/mover                          the mover (POSIX sh and coreutils)
-config.example.toml                    commented example configuration; copy it to config.toml
-templates/vsftpd.conf.in               vsftpd configuration, @PLACEHOLDERS@ filled from the config
-templates/pam.brother-scan-ftp.in      PAM stack of the FTP account
-templates/brother-scan-ftp.props.in    sandbox properties of the transient vsftpd unit
-templates/brother-scan-mover.props.in  sandbox properties of the transient mover unit
-tests/test_brother_ftp.py              unit tests of the tool (unittest)
-tests/test_mover.sh                    tests of the mover with sample files
-PATHS.md                               every system change, with manual removal commands
-LICENSE                                MIT License
-.gitignorekeeps local configuration, secrets and render output out of git
-```
-
 ## Testing
 
 The tests run without root and change nothing on the system:
@@ -662,13 +630,6 @@ Verified on the reference system (Ubuntu 24.04, MFC-L3720CDW):
   control panel worked; the scans arrived in `~/Downloads` through the transient `.path`
   trigger. This test led to two settings that are now built in: vsftpd's `seccomp_sandbox` is
   off, and the Brother profile must use **TLS (Explicit Mode)**.
-
-## Version
-
-This is brother-ftp 1.0.0, the first public release. Version numbers follow
-[Semantic Versioning](https://semver.org/): the command line, the configuration keys and the
-installed paths are the public interface. `brother-ftp --version` prints the version, and
-`brother-ftp status` also shows the version of the installed copy.
 
 ## Author
 
